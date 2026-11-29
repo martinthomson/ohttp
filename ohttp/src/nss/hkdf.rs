@@ -13,7 +13,7 @@ use super::{
         },
     },
 };
-use crate::err::Res;
+use crate::{Hex, KeyData, err::Res};
 
 #[derive(Clone, Copy)]
 pub enum KeyMechanism {
@@ -102,10 +102,8 @@ impl Hkdf {
 
         let prk = SymKey::from_ptr(ptr)?;
         trace!(
-            "HKDF extract: salt={} ikm={} prk={}",
-            hex::encode(salt),
-            hex::encode(ikm.key_data()?),
-            hex::encode(prk.key_data()?),
+            "HKDF extract: salt={salt} ikm={ikm:?} prk={prk:?}",
+            salt = Hex(salt),
         );
         Ok(prk)
     }
@@ -140,10 +138,8 @@ impl Hkdf {
         };
         let okm = SymKey::from_ptr(ptr)?;
         trace!(
-            "HKDF expand_key: prk={} info={} okm={}",
-            hex::encode(prk.key_data()?),
-            hex::encode(info),
-            hex::encode(okm.key_data()?),
+            "HKDF expand_key: prk={prk:?} info={info} okm={okm:?}",
+            info = Hex(info),
         );
         Ok(okm)
     }
@@ -162,21 +158,18 @@ impl Hkdf {
             )
         };
         let k = SymKey::from_ptr(ptr)?;
-        let r = Vec::from(k.key_data()?);
         trace!(
-            "HKDF expand_data: prk={} info={} okm={}",
-            hex::encode(prk.key_data()?),
-            hex::encode(info),
-            hex::encode(&r),
+            "HKDF expand_data: prk={prk:?} info={info} okm={k:?}",
+            info = Hex(info),
         );
-        Ok(r)
+        k.key_data()
     }
 }
 
 #[cfg(test)]
 mod test {
     use super::{super::super::hpke::Kdf, Hkdf};
-    use crate::init;
+    use crate::{KeyData, init};
 
     fn sha256_example(
         ikm: &[u8],

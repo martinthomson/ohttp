@@ -29,7 +29,6 @@ aes-gcm = {version = "0.11", optional = true, features = ["zeroize"]}
 byteorder = "1.4"
 chacha20poly1305 = {version = "0.11", optional = true, features = ["zeroize"]}
 futures = {version = "0.3", optional = true}
-hex = "0.4"
 hkdf = {version = "0.13", optional = true}
 hpke = {version = "0.14", optional = true, default-features = false, features = ["getrandom", "x25519", "nistp", "mlkem", "aes", "chacha"]}
 log = {version = "0.4", default-features = false}

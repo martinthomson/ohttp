@@ -13,6 +13,7 @@ use std::{
 };
 
 use crate::{
+    Hex, KeyData,
     err::{Error, Res},
     nss::err::{Error as NssError, secstatus_to_res},
 };
@@ -72,7 +73,9 @@ macro_rules! scoped_ptr {
 
 scoped_ptr!(PrivateKey, SECKEYPrivateKey, SECKEY_DestroyPrivateKey);
 
-impl PrivateKey {
+impl KeyData for PrivateKey {
+    const NAME: &'static str = "PrivateKey";
+
     fn key_data(&self) -> Res<Vec<u8>> {
         if !cfg!(feature = "unsafe-print-secrets") {
             return Err(Error::from(NssError::internal()));
@@ -116,19 +119,17 @@ impl Clone for PrivateKey {
 
 impl std::fmt::Debug for PrivateKey {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        if let Ok(b) = self.key_data() {
-            write!(f, "PrivateKey {}", hex::encode(b))
-        } else {
-            write!(f, "Opaque PrivateKey")
-        }
+        write!(f, "{:?}", Hex(self))
     }
 }
 
 scoped_ptr!(PublicKey, SECKEYPublicKey, SECKEY_DestroyPublicKey);
 
-impl PublicKey {
-    /// Get the HPKE serialization of the public key.
-    pub fn key_data(&self) -> Res<Vec<u8>> {
+impl KeyData for PublicKey {
+    const NAME: &'static str = "PublicKey";
+
+    // Get the HPKE serialization of the public key.
+    fn key_data(&self) -> Res<Vec<u8>> {
         let mut buf = vec![0; 100];
         let mut len: c_uint = 0;
         secstatus_to_res(unsafe {
@@ -156,11 +157,7 @@ impl Clone for PublicKey {
 
 impl std::fmt::Debug for PublicKey {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        if let Ok(b) = self.key_data() {
-            write!(f, "PublicKey {}", hex::encode(b))
-        } else {
-            write!(f, "Opaque PublicKey")
-        }
+        write!(f, "{:?}", Hex(self))
     }
 }
 
@@ -175,20 +172,24 @@ impl Slot {
 
 scoped_ptr!(SymKey, PK11SymKey, PK11_FreeSymKey);
 
-impl SymKey {
-    /// You really don't want to use this.
-    ///
-    /// # Errors
-    /// Some keys cannot be inspected in this way.
-    /// Also, internal errors in case of failures in NSS.
-    pub fn key_data(&self) -> Res<&[u8]> {
+impl KeyData for SymKey {
+    const NAME: &'static str = "SymKey";
+
+    // You really don't want to use this.
+    //
+    // # Errors
+    // Some keys cannot be inspected in this way.
+    // Also, internal errors in case of failures in NSS.
+    fn key_data(&self) -> Res<Vec<u8>> {
         secstatus_to_res(unsafe { PK11_ExtractKeyValue(self.ptr) })?;
 
         let key_item = unsafe { PK11_GetKeyData(self.ptr) };
         // This is accessing a value attached to the key, so we can treat this as a borrow.
         match unsafe { key_item.as_mut() } {
             None => Err(NssError::last()),
-            Some(key) => Ok(unsafe { std::slice::from_raw_parts(key.data, key.len as usize) }),
+            Some(key) => {
+                Ok(unsafe { std::slice::from_raw_parts(key.data, key.len as usize) }.to_vec())
+            }
         }
     }
 }
@@ -203,12 +204,7 @@ impl Clone for SymKey {
 
 impl std::fmt::Debug for SymKey {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        if cfg!(feature = "unsafe-print-secrets")
-            && let Ok(b) = self.key_data()
-        {
-            return write!(f, "SymKey {}", hex::encode(b));
-        }
-        write!(f, "Opaque SymKey")
+        write!(f, "{:?}", Hex(self))
     }
 }
 

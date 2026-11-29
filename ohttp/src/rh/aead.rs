@@ -147,9 +147,11 @@ impl Encrypt for Aead {
 
 #[cfg(test)]
 mod test {
+    use log::trace;
+
     use super::SequenceNumber;
     use crate::{
-        Aead, Mode, NONCE_LEN,
+        Aead, Hex, Mode, NONCE_LEN,
         crypto::{Decrypt, Encrypt},
         hpke::Aead as AeadId,
         init,
@@ -301,7 +303,7 @@ mod test {
 
         for i in 1..5 {
             let ct = e.seal(&[], PT).unwrap();
-            println!("ct{i}: {}", hex::encode(&ct));
+            trace!("ct{i}: {}", Hex(&ct));
 
             let pt = d.open(&[], &ct).unwrap();
             assert_eq!(pt, PT);
