@@ -15,7 +15,7 @@ use crate::rh::hpke::{
     Config as HpkeConfig, HpkeR, PrivateKey, PublicKey, derive_key_pair, generate_key_pair,
 };
 use crate::{
-    KeyId,
+    KeyData, KeyId,
     err::{Error, Res},
     hpke::{Aead as AeadId, Kdf, Kem},
 };
@@ -297,7 +297,7 @@ mod test {
     use std::iter::zip;
 
     use crate::{
-        Error, KeyConfig, KeyId, SymmetricSuite,
+        Error, KeyConfig, KeyData, KeyId, SymmetricSuite,
         hpke::{Aead, Kdf, Kem},
         init,
     };

@@ -10,14 +10,14 @@ pub mod hpke;
 
 use zeroize::Zeroize;
 
-use crate::err::Res;
+use crate::{Hex, KeyData, err::Res};
 
 pub struct SymKey(Vec<u8>);
 
-impl SymKey {
-    #[allow(clippy::unnecessary_wraps)]
-    pub fn key_data(&self) -> Res<&[u8]> {
-        Ok(&self.0)
+impl KeyData for SymKey {
+    const NAME: &'static str = "SymKey";
+    fn key_data(&self) -> Res<Vec<u8>> {
+        Ok(self.0.clone())
     }
 }
 
@@ -46,11 +46,6 @@ impl AsRef<[u8]> for SymKey {
 
 impl std::fmt::Debug for SymKey {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        if cfg!(feature = "unsafe-print-secrets")
-            && let Ok(b) = self.key_data()
-        {
-            return write!(f, "SymKey {}", hex::encode(b));
-        }
-        write!(f, "Opaque SymKey")
+        write!(f, "{:?}", Hex(self))
     }
 }

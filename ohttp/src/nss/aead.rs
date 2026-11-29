@@ -111,8 +111,7 @@ impl Aead {
         nonce_base: [u8; NONCE_LEN],
     ) -> Res<Self> {
         trace!(
-            "New AEAD: key={} nonce_base={}",
-            hex::encode(key.key_data()?),
+            "New AEAD: key={key:?} nonce_base={}",
             hex::encode(nonce_base)
         );
 

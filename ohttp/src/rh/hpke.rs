@@ -14,7 +14,7 @@ use rust_hpke::{
 
 use super::SymKey;
 use crate::{
-    Error, Res,
+    Error, Hex, Res,
     crypto::{Decrypt, Encrypt},
     hpke::{Aead, Kdf, Kem},
 };
@@ -84,18 +84,20 @@ macro_rules! hpke_kems {
             $( $variant(<$kem as KemTrait>::PrivateKey), )*
         }
 
-        impl PublicKey {
-            #[allow(clippy::unnecessary_wraps)]
-            pub fn key_data(&self) -> Res<Vec<u8>> {
+        impl crate::KeyData for PublicKey {
+            const NAME: &'static str = "PublicKey";
+
+            fn key_data(&self) -> Res<Vec<u8>> {
                 Ok(match self {
                     $( Self::$variant(k) => Vec::from(k.to_bytes().as_slice()), )*
                 })
             }
         }
 
-        impl PrivateKey {
-            #[allow(clippy::unnecessary_wraps)]
-            pub fn key_data(&self) -> Res<Vec<u8>> {
+        impl crate::KeyData for PrivateKey {
+            const NAME: &'static str = "PrivateKey";
+
+            fn key_data(&self) -> Res<Vec<u8>> {
                 Ok(match self {
                     $( Self::$variant(k) => Vec::from(k.to_bytes().as_slice()), )*
                 })
@@ -155,22 +157,13 @@ hpke_kems! {
 
 impl std::fmt::Debug for PublicKey {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        if let Ok(b) = self.key_data() {
-            write!(f, "PublicKey {}", hex::encode(b))
-        } else {
-            write!(f, "Opaque PublicKey")
-        }
+        write!(f, "{:?}", Hex(self))
     }
 }
 
 impl std::fmt::Debug for PrivateKey {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        if cfg!(feature = "unsafe-print-secrets")
-            && let Ok(b) = self.key_data()
-        {
-            return write!(f, "PrivateKey {}", hex::encode(b));
-        }
-        write!(f, "Opaque PrivateKey")
+        write!(f, "{:?}", Hex(self))
     }
 }
 

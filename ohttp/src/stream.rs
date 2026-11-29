@@ -875,7 +875,7 @@ mod test {
 
     use super::ChunkWriter;
     use crate::{
-        ClientRequest, Error, KeyConfig, Server, SymmetricSuite,
+        ClientRequest, Error, Hex, KeyConfig, Server, SymmetricSuite,
         hpke::{Aead, Kdf, Kem},
         stream::MAX_CHUNK_PLAINTEXT,
         test::{KEY_ID, REQUEST, RESPONSE, init, make_config},
@@ -888,7 +888,7 @@ mod test {
         let server_config = make_config();
         let server = Server::new(server_config).unwrap();
         let encoded_config = server.config().encode().unwrap();
-        trace!("Config: {}", hex::encode(&encoded_config));
+        trace!("Config: {}", Hex(&encoded_config));
 
         // The client sends a request.
         let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
@@ -897,9 +897,9 @@ mod test {
         client_request.write_all(REQUEST).sync_resolve().unwrap();
         client_request.close().sync_resolve().unwrap();
 
-        trace!("Request: {}", hex::encode(REQUEST));
+        trace!("Request: {}", Hex(REQUEST));
         let enc_request = request_read.sync_read_to_end();
-        trace!("Encapsulated Request: {}", hex::encode(&enc_request));
+        trace!("Encapsulated Request: {}", Hex(&enc_request));
 
         // The server receives a request.
         let mut server_request = server.decapsulate_stream(&enc_request[..]);
@@ -912,13 +912,13 @@ mod test {
         server_response.close().sync_resolve().unwrap();
 
         let enc_response = response_read.sync_read_to_end();
-        trace!("Encapsulated Response: {}", hex::encode(&enc_response));
+        trace!("Encapsulated Response: {}", Hex(&enc_response));
 
         // The client receives a response.
         let mut client_response = client_request.response(&enc_response[..]).unwrap();
         let response_buf = client_response.sync_read_to_end();
         assert_eq!(response_buf, RESPONSE);
-        trace!("Response: {}", hex::encode(response_buf));
+        trace!("Response: {}", Hex(&response_buf));
     }
 
     /// Run the `request_response` test, but do it with streams that are one byte apiece
@@ -930,7 +930,7 @@ mod test {
         let server_config = make_config();
         let server = Server::new(server_config).unwrap();
         let encoded_config = server.config().encode().unwrap();
-        trace!("Config: {}", hex::encode(&encoded_config));
+        trace!("Config: {}", Hex(&encoded_config));
 
         // The client sends a request.
         let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
@@ -940,9 +940,9 @@ mod test {
         client_request.write_all(REQUEST).sync_resolve().unwrap();
         client_request.close().sync_resolve().unwrap();
 
-        trace!("Request: {}", hex::encode(REQUEST));
+        trace!("Request: {}", Hex(REQUEST));
         let enc_request = request_read.sync_read_to_end();
-        trace!("Encapsulated Request: {}", hex::encode(&enc_request));
+        trace!("Encapsulated Request: {}", Hex(&enc_request));
 
         // The server receives a request.
         let enc_req_stream = Stutter::new(Dribble::new(&enc_request[..]));
@@ -957,14 +957,14 @@ mod test {
         server_response.close().sync_resolve().unwrap();
 
         let enc_response = response_read.sync_read_to_end();
-        trace!("Encapsulated Response: {}", hex::encode(&enc_response));
+        trace!("Encapsulated Response: {}", Hex(&enc_response));
 
         // The client receives a response.
         let enc_resp_stream = Stutter::new(Dribble::new(&enc_response[..]));
         let mut client_response = client_request.response(enc_resp_stream).unwrap();
         let response_buf = client_response.sync_read_to_end();
         assert_eq!(response_buf, RESPONSE);
-        trace!("Response: {}", hex::encode(response_buf));
+        trace!("Response: {}", Hex(&response_buf));
     }
 
     fn write_wrapped<S, W, T>(s: S, w: W, data: &[u8]) -> S
@@ -1050,7 +1050,7 @@ mod test {
         let server_config = make_config();
         let server = Server::new(server_config).unwrap();
         let encoded_config = server.config().encode().unwrap();
-        trace!("Config: {}", hex::encode(&encoded_config));
+        trace!("Config: {}", Hex(&encoded_config));
 
         // The client sends a request.
         let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
@@ -1058,9 +1058,9 @@ mod test {
         let client_request = client.encapsulate_stream(request_write).unwrap();
         let client_request = write_wrapped(client_request, StutterDribble::new, REQUEST);
 
-        trace!("Request: {}", hex::encode(REQUEST));
+        trace!("Request: {}", Hex(REQUEST));
         let enc_request = request_read.sync_read_to_end();
-        trace!("Encapsulated Request: {}", hex::encode(&enc_request));
+        trace!("Encapsulated Request: {}", Hex(&enc_request));
 
         // The server receives a request.
         let enc_req_stream = &enc_request[..];
@@ -1074,13 +1074,13 @@ mod test {
         _ = write_wrapped(server_response, StutterDribble::new, RESPONSE);
 
         let enc_response = response_read.sync_read_to_end();
-        trace!("Encapsulated Response: {}", hex::encode(&enc_response));
+        trace!("Encapsulated Response: {}", Hex(&enc_response));
 
         // The client receives a response.
         let client_response = client_request.response(&enc_response[..]).unwrap();
         let (response_data, _) = read_wrapped(client_response, StutterDribble::new);
         assert_eq!(response_data, RESPONSE);
-        trace!("Response: {}", hex::encode(response_data));
+        trace!("Response: {}", Hex(&response_data));
     }
 
     /// Read request and response chunks whose lengths are multi-byte varints
@@ -1141,7 +1141,7 @@ mod test {
         let server_config = make_config();
         let server = Server::new(server_config).unwrap();
         let encoded_config = server.config().encode().unwrap();
-        trace!("Config: {}", hex::encode(&encoded_config));
+        trace!("Config: {}", Hex(&encoded_config));
 
         // The client sends a request.
         let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
@@ -1153,9 +1153,9 @@ mod test {
             REQUEST,
         );
 
-        trace!("Request: {}", hex::encode(REQUEST));
+        trace!("Request: {}", Hex(REQUEST));
         let enc_request = request_read.sync_read_to_end();
-        trace!("Encapsulated Request: {}", hex::encode(&enc_request));
+        trace!("Encapsulated Request: {}", Hex(&enc_request));
 
         // The server receives a request.
         let enc_req_stream = &enc_request[..];
@@ -1173,13 +1173,13 @@ mod test {
         );
 
         let enc_response = response_read.sync_read_to_end();
-        trace!("Encapsulated Response: {}", hex::encode(&enc_response));
+        trace!("Encapsulated Response: {}", Hex(&enc_response));
 
         // The client receives a response.
         let client_response = client_request.response(&enc_response[..]).unwrap();
         let (response_data, _) = read_wrapped(client_response, Stutter::new);
         assert_eq!(response_data, RESPONSE);
-        trace!("Response: {}", hex::encode(response_data));
+        trace!("Response: {}", Hex(&response_data));
     }
 
     /// Check that a longer request can be read properly.
@@ -1193,7 +1193,7 @@ mod test {
         let server_config = make_config();
         let server = Server::new(server_config).unwrap();
         let encoded_config = server.config().encode().unwrap();
-        trace!("Config: {}", hex::encode(&encoded_config)); // The client sends a request.
+        trace!("Config: {}", Hex(&encoded_config)); // The client sends a request.
         let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
         let (mut request_read, request_write) = Pipe::new();
         let mut client_request = client.encapsulate_stream(request_write).unwrap();
@@ -1202,9 +1202,9 @@ mod test {
             .sync_resolve()
             .unwrap();
         client_request.close().sync_resolve().unwrap();
-        trace!("Request: {}", hex::encode(LONG_REQUEST));
+        trace!("Request: {}", Hex(LONG_REQUEST));
         let enc_request = request_read.sync_read_to_end();
-        trace!("Encapsulated Request: {}", hex::encode(&enc_request)); // The server receives a request.
+        trace!("Encapsulated Request: {}", Hex(&enc_request)); // The server receives a request.
         let mut server_request = server.decapsulate_stream(&enc_request[..]);
         assert_eq!(server_request.sync_read_to_end(), LONG_REQUEST);
     }

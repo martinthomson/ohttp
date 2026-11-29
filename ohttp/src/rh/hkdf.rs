@@ -6,6 +6,7 @@ use sha2::{Sha256, Sha384, Sha512};
 
 use super::SymKey;
 use crate::{
+    Hex,
     err::{Error, Res},
     hpke::{Aead, Kdf},
 };
@@ -61,10 +62,8 @@ impl Hkdf {
             }
         };
         trace!(
-            "HKDF extract: salt={} ikm={:?} prk={:?}",
-            hex::encode(salt),
-            ikm,
-            prk
+            "HKDF extract: salt={salt} ikm={ikm:?} prk={prk:?}",
+            salt = Hex(&salt),
         );
         Ok(prk)
     }
@@ -72,10 +71,8 @@ impl Hkdf {
     pub fn expand_key(&self, prk: &SymKey, info: &[u8], key_mech: KeyMechanism) -> Res<SymKey> {
         let okm = SymKey::from(self.expand_data(prk, info, key_mech.len())?);
         trace!(
-            "HKDF expand_key: prk={:?} info={} okm={:?}",
-            prk,
-            hex::encode(info),
-            okm,
+            "HKDF expand_key: prk={prk:?} info={info} okm={okm:?}",
+            info = Hex(&info),
         );
         Ok(okm)
     }
@@ -97,11 +94,8 @@ impl Hkdf {
             }
         }
         trace!(
-            "HKDF expand_data: prk={:?} info={} len={} okm={:?}",
-            prk,
-            hex::encode(info),
-            len,
-            hex::encode(&okm),
+            "HKDF expand_data: prk={prk:?} info={info} len={len}",
+            info = Hex(&info),
         );
         Ok(okm)
     }
@@ -110,7 +104,7 @@ impl Hkdf {
 #[cfg(test)]
 mod test {
     use super::{super::super::hpke::Kdf, Hkdf};
-    use crate::init;
+    use crate::{KeyData, init};
 
     fn sha256_example(
         ikm: &[u8],

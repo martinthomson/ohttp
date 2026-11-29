@@ -23,6 +23,7 @@ pub mod stream;
 use std::{
     cmp::max,
     convert::TryFrom,
+    fmt::Write,
     io::{Cursor, Read},
     mem::size_of,
 };
@@ -81,7 +82,7 @@ fn build_info(label: &[u8], key_id: KeyId, config: HpkeConfig) -> Res<Vec<u8>> {
     info.write_u16::<NetworkEndian>(u16::from(config.kem()))?;
     info.write_u16::<NetworkEndian>(u16::from(config.kdf()))?;
     info.write_u16::<NetworkEndian>(u16::from(config.aead()))?;
-    trace!("HPKE info: {}", hex::encode(&info));
+    trace!("HPKE info: {}", Hex(&info));
     Ok(info)
 }
 
@@ -323,17 +324,68 @@ impl ClientResponse {
     }
 }
 
+trait KeyData {
+    const NAME: &'static str;
+    fn key_data(&self) -> Res<Vec<u8>>;
+}
+
+struct Hex<'a, T: ?Sized>(&'a T);
+
+impl<T: ?Sized> Hex<'_, T> {
+    fn hex(f: &mut std::fmt::Formatter<'_>, data: &[u8]) -> std::fmt::Result {
+        const HEX: &[u8] = b"0123456789abcdef";
+        const CHUNK_SIZE: usize = 128;
+        let mut chunk = [0u8; CHUNK_SIZE * 2];
+        for slice in data.chunks(CHUNK_SIZE) {
+            for (i, &b) in slice.iter().enumerate() {
+                chunk[i * 2] = HEX[usize::from(b >> 4)];
+                chunk[i * 2 + 1] = HEX[usize::from(b & 0xf)];
+            }
+            // SAFETY: only ASCII hex is written to the chunk
+            f.write_str(unsafe { std::str::from_utf8_unchecked(&chunk[..slice.len() * 2]) })?;
+        }
+        Ok(())
+    }
+}
+
+impl<T: KeyData> std::fmt::Debug for Hex<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(T::NAME)?;
+        f.write_char('=')?;
+        if cfg!(feature = "unsafe-print-secrets") {
+            if let Ok(data) = self.0.key_data() {
+                Self::hex(f, &data)
+            } else {
+                f.write_str("[error]")
+            }
+        } else {
+            f.write_str("[opaque]")
+        }
+    }
+}
+
+impl<T: AsRef<[u8]> + ?Sized> std::fmt::Display for Hex<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if cfg!(feature = "unsafe-print-secrets") {
+            Self::hex(f, self.0.as_ref())
+        } else {
+            f.write_str("[opaque]")
+        }
+    }
+}
+
 #[cfg(all(test, feature = "client", feature = "server"))]
 mod test {
-    use std::{fmt::Debug, io::ErrorKind};
+    use std::{cell::RefCell, fmt::Debug, io::ErrorKind, sync::Once};
 
-    use log::trace;
+    use log::{LevelFilter, Log, Metadata, Record, trace};
 
     use crate::{
-        ClientRequest, Error, KeyConfig, KeyId, Server,
+        ClientRequest, Error, Hex, Hkdf, HpkeConfig, KeyConfig, KeyId, Mode, Server,
         config::SymmetricSuite,
         err::Res,
         hpke::{Aead, Kdf, Kem},
+        make_aead,
     };
 
     pub const KEY_ID: KeyId = 1;
@@ -349,13 +401,95 @@ mod test {
     ];
     pub const RESPONSE: &[u8] = &[0x01, 0x40, 0xc8];
 
+    thread_local! {
+        static LOG: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    }
+
+    /// Passes everything on to `env_logger` and keeps a copy for `logged()`.
+    struct TestLogger(env_logger::Logger);
+
+    impl Log for TestLogger {
+        fn enabled(&self, _metadata: &Metadata) -> bool {
+            true
+        }
+
+        fn log(&self, record: &Record) {
+            LOG.with_borrow_mut(|log| {
+                if let Some(log) = log {
+                    log.push(record.args().to_string());
+                }
+            });
+            self.0.log(record);
+        }
+
+        fn flush(&self) {
+            self.0.flush();
+        }
+    }
+
     pub fn init() {
+        static LOGGER: Once = Once::new();
+
         crate::init();
-        _ = env_logger::try_init(); // ignore errors here
+        LOGGER.call_once(|| {
+            let logger = TestLogger(env_logger::Logger::from_default_env());
+            log::set_logger(Box::leak(Box::new(logger))).unwrap();
+            log::set_max_level(LevelFilter::Trace);
+        });
+    }
+
+    /// Runs `f` and returns what it logged on this thread.
+    fn logged(f: impl FnOnce()) -> Vec<String> {
+        LOG.set(Some(Vec::new()));
+        f();
+        LOG.take().unwrap()
     }
 
     pub fn make_config() -> KeyConfig {
         KeyConfig::new(KEY_ID, KEM, Vec::from(SYMMETRIC)).unwrap()
+    }
+
+    #[test]
+    fn secrets_not_logged() {
+        // Test Case 1 from <https://tools.ietf.org/html/rfc5869#appendix-A.1>,
+        // with the salt split into `enc` and the response nonce.
+        const SECRET: &[u8] = &[0x0b; 22];
+        const ENC: &[u8] = &[0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
+        const RESPONSE_NONCE: &[u8] = &[0x08, 0x09, 0x0a, 0x0b, 0x0c];
+        const PRK: &[u8] = &[
+            0x07, 0x77, 0x09, 0x36, 0x2c, 0x2e, 0x32, 0xdf, 0x0d, 0xdc, 0x3f, 0x0d, 0xc4, 0x7b,
+            0xba, 0x63, 0x90, 0xb6, 0xc7, 0x3b, 0xb5, 0x0f, 0x9c, 0x31, 0x22, 0xec, 0x84, 0x4a,
+            0xd7, 0xc2, 0xb3, 0xe5,
+        ];
+        const KEY: &[u8] = &[
+            0x61, 0x22, 0x2c, 0x33, 0xc9, 0x32, 0xd7, 0x03, 0xe6, 0xfe, 0x96, 0x0d, 0xe7, 0x6a,
+            0x38, 0x83,
+        ];
+
+        struct AlwaysHex<'a, T: ?Sized>(&'a T);
+        impl<T: AsRef<[u8]> + ?Sized> std::fmt::Display for AlwaysHex<'_, T> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                Hex::<T>::hex(f, self.0.as_ref())
+            }
+        }
+
+        init();
+
+        let cfg = HpkeConfig::new(KEM, Kdf::HkdfSha256, Aead::Aes128Gcm);
+        let secret = Hkdf::import_ikm(SECRET).unwrap();
+        let log = logged(|| {
+            make_aead(Mode::Decrypt, cfg, &secret, ENC, RESPONSE_NONCE).unwrap();
+        });
+
+        assert!(log[0].starts_with("HKDF extract: salt="));
+        for secret in [ENC, RESPONSE_NONCE, SECRET, PRK, KEY] {
+            let secret = format!("{}", AlwaysHex(secret));
+            assert_eq!(
+                log.iter().any(|line| line.contains(&secret)),
+                cfg!(feature = "unsafe-print-secrets"),
+                "{secret} found in {log:x?}"
+            );
+        }
     }
 
     #[test]
@@ -365,22 +499,22 @@ mod test {
         let server_config = make_config();
         let server = Server::new(server_config).unwrap();
         let encoded_config = server.config().encode().unwrap();
-        trace!("Config: {}", hex::encode(&encoded_config));
+        trace!("Config: {}", Hex(&encoded_config));
 
         let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
         let (enc_request, client_response) = client.encapsulate(REQUEST).unwrap();
-        trace!("Request: {}", hex::encode(REQUEST));
-        trace!("Encapsulated Request: {}", hex::encode(&enc_request));
+        trace!("Request: {}", Hex(REQUEST));
+        trace!("Encapsulated Request: {}", Hex(&enc_request));
 
         let (request, server_response) = server.decapsulate(&enc_request).unwrap();
         assert_eq!(&request[..], REQUEST);
 
         let enc_response = server_response.encapsulate(RESPONSE).unwrap();
-        trace!("Encapsulated Response: {}", hex::encode(&enc_response));
+        trace!("Encapsulated Response: {}", Hex(&enc_response));
 
         let response = client_response.decapsulate(&enc_response).unwrap();
         assert_eq!(&response[..], RESPONSE);
-        trace!("Response: {}", hex::encode(RESPONSE));
+        trace!("Response: {}", Hex(RESPONSE));
     }
 
     #[test]
@@ -397,11 +531,11 @@ mod test {
         let server_config = KeyConfig::new(KEY_ID, Kem::P256Sha256, Vec::from(SYMMETRIC)).unwrap();
         let server = Server::new(server_config).unwrap();
         let encoded_config = server.config().encode().unwrap();
-        trace!("P256 Config: {}", hex::encode(&encoded_config));
+        trace!("P256 Config: {}", Hex(&encoded_config));
 
         let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
         let (enc_request, client_response) = client.encapsulate(REQUEST).unwrap();
-        trace!("P256 Encapsulated Request: {}", hex::encode(&enc_request));
+        trace!("P256 Encapsulated Request: {}", Hex(&enc_request));
 
         let (request, server_response) = server.decapsulate(&enc_request).unwrap();
         assert_eq!(&request[..], REQUEST);
@@ -425,11 +559,11 @@ mod test {
         let server_config = KeyConfig::new(KEY_ID, Kem::P384Sha384, Vec::from(SYMMETRIC)).unwrap();
         let server = Server::new(server_config).unwrap();
         let encoded_config = server.config().encode().unwrap();
-        trace!("P384 Config: {}", hex::encode(&encoded_config));
+        trace!("P384 Config: {}", Hex(&encoded_config));
 
         let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
         let (enc_request, client_response) = client.encapsulate(REQUEST).unwrap();
-        trace!("P384 Encapsulated Request: {}", hex::encode(&enc_request));
+        trace!("P384 Encapsulated Request: {}", Hex(&enc_request));
 
         let (request, server_response) = server.decapsulate(&enc_request).unwrap();
         assert_eq!(&request[..], REQUEST);
@@ -451,11 +585,11 @@ mod test {
         let server_config = KeyConfig::new(KEY_ID, Kem::P521Sha512, Vec::from(SYMMETRIC)).unwrap();
         let server = Server::new(server_config).unwrap();
         let encoded_config = server.config().encode().unwrap();
-        trace!("P521 Config: {}", hex::encode(&encoded_config));
+        trace!("P521 Config: {}", Hex(&encoded_config));
 
         let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
         let (enc_request, client_response) = client.encapsulate(REQUEST).unwrap();
-        trace!("P521 Encapsulated Request: {}", hex::encode(&enc_request));
+        trace!("P521 Encapsulated Request: {}", Hex(&enc_request));
 
         let (request, server_response) = server.decapsulate(&enc_request).unwrap();
         assert_eq!(&request[..], REQUEST);
@@ -477,11 +611,11 @@ mod test {
         let server_config = KeyConfig::new(KEY_ID, Kem::XWing, Vec::from(SYMMETRIC)).unwrap();
         let server = Server::new(server_config).unwrap();
         let encoded_config = server.config().encode().unwrap();
-        trace!("X-Wing Config: {}", hex::encode(&encoded_config));
+        trace!("X-Wing Config: {}", Hex(&encoded_config));
 
         let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
         let (enc_request, client_response) = client.encapsulate(REQUEST).unwrap();
-        trace!("X-Wing Encapsulated Request: {}", hex::encode(&enc_request));
+        trace!("X-Wing Encapsulated Request: {}", Hex(&enc_request));
 
         let (request, server_response) = server.decapsulate(&enc_request).unwrap();
         assert_eq!(&request[..], REQUEST);
