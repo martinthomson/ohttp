@@ -188,9 +188,6 @@ impl KeyConfig {
 
         // Note that the KDF and AEAD doesn't matter here.
         let kem_config = HpkeConfig::new(kem, Kdf::HkdfSha256, AeadId::Aes128Gcm);
-        if !kem_config.supported() {
-            return Err(Error::Unsupported);
-        }
         let mut pk_buf = vec![0; kem_config.kem().n_pk()];
         r.read_exact(&mut pk_buf)?;
 
@@ -215,6 +212,10 @@ impl KeyConfig {
         // Check that there was nothing extra and we are at the end of the buffer.
         if r.position() != end_position {
             return Err(Error::Format);
+        }
+
+        if !kem_config.supported() {
+            return Err(Error::Unsupported);
         }
 
         let pk = HpkeR::decode_public_key(kem_config.kem(), &pk_buf)?;
