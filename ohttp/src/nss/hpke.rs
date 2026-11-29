@@ -117,15 +117,14 @@ pub struct HpkeS {
 
 impl HpkeS {
     /// Create a new context that uses the KEM mode for sending.
-    #[allow(clippy::similar_names)]
     pub fn new(config: Config, pk_r: &PublicKey, info: &[u8]) -> Res<Self> {
-        let (sk_e, pk_e) = generate_key_pair(config.kem)?;
         let context = HpkeContext::new(config)?;
+        // NSS handles sender key material for the selected KEM. Hybrid KEMs require null keys.
         secstatus_to_res(unsafe {
             sys::PK11_HPKE_SetupS(
                 context.ptr(),
-                pk_e.ptr(),
-                sk_e.ptr(),
+                null(),
+                null_mut(),
                 pk_r.ptr(),
                 &Item::wrap(info),
             )
@@ -268,7 +267,9 @@ impl Deref for HpkeR {
 
 /// Generate a key pair for the identified KEM.
 pub fn generate_key_pair(kem: Kem) -> Res<(PrivateKey, PublicKey)> {
-    assert_eq!(kem, Kem::X25519Sha256);
+    if kem != Kem::X25519Sha256 {
+        return Err(crate::Error::Unsupported);
+    }
     let slot = Slot::internal()?;
 
     let oid_data = unsafe { sys::SECOID_FindOIDByTag(sys::SECOidTag::SEC_OID_CURVE25519) };
@@ -322,6 +323,45 @@ pub fn generate_key_pair(kem: Kem) -> Res<(PrivateKey, PublicKey)> {
     let pk = PublicKey::from_ptr(public_ptr)?;
     trace!("Generated key pair: sk={sk:?} pk={pk:?}");
     Ok((sk, pk))
+}
+
+#[cfg(all(test, nss_xwing_key_import))]
+pub(crate) fn import_xwing_test_key(mut seed: [u8; 32]) -> Res<PrivateKey> {
+    fn attribute<T>(kind: u32, value: &mut T) -> sys::CK_ATTRIBUTE {
+        sys::CK_ATTRIBUTE {
+            type_: sys::CK_ATTRIBUTE_TYPE::from(kind),
+            pValue: std::ptr::from_mut(value).cast(),
+            ulValueLen: sys::CK_ULONG::try_from(size_of::<T>()).unwrap(),
+        }
+    }
+
+    let slot = Slot::internal()?;
+    let mut class = sys::CK_ULONG::from(sys::CKO_PRIVATE_KEY);
+    let mut kind = sys::CK_ULONG::from(sys::CKK_NSS_HYBRID_KEM);
+    let mut parameters = sys::CK_ULONG::from(sys::CKP_NSS_HYBRID_KEM_MLKEM768_X25519);
+    let mut token = sys::CK_BBOOL::from(false);
+    let mut private = sys::CK_BBOOL::from(false);
+    let mut sensitive = sys::CK_BBOOL::from(false);
+    let mut decapsulate = sys::CK_BBOOL::from(true);
+    let attributes = [
+        attribute(sys::CKA_CLASS, &mut class),
+        attribute(sys::CKA_KEY_TYPE, &mut kind),
+        attribute(sys::CKA_NSS_PARAMETER_SET, &mut parameters),
+        attribute(sys::CKA_TOKEN, &mut token),
+        attribute(sys::CKA_PRIVATE, &mut private),
+        attribute(sys::CKA_SENSITIVE, &mut sensitive),
+        attribute(sys::CKA_DECAPSULATE, &mut decapsulate),
+        attribute(sys::CKA_VALUE, &mut seed),
+    ];
+    let key = unsafe {
+        sys::PK11_CreatePrivateKeyFromTemplate(
+            slot.ptr(),
+            attributes.as_ptr(),
+            c_uint::try_from(attributes.len()).unwrap(),
+            null_mut(),
+        )
+    };
+    PrivateKey::from_ptr(key)
 }
 
 #[cfg(test)]

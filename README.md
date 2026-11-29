@@ -69,6 +69,13 @@ Resource and a Target Resource.  You will need to provide your own relay.
 Though a direct request to the server will demonstrate that things are working,
 the server sees your IP address.
 
+With `rust-hpke`, `ohttp-server` advertises X-Wing (ML-KEM-768 with X25519) by
+default. Pass `--x25519-fallback` to advertise both X-Wing and classical X25519,
+or `--x25519` to advertise only classical X25519. Clients choose a key from the
+list and `ohttp` clients prefer X-Wing when they support it. The `nss` server
+uses classical X25519. NSS clients can use X-Wing when their NSS library
+supports it.
+
 
 ## Getting and Building With NSS
 
