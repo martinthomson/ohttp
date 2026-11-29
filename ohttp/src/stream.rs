@@ -1366,7 +1366,7 @@ mod test {
         // Write out a zero-length chunk before finalizing the request.
         let f = ChunkWriter::flush(&mut writer, &mut cx);
         assert!(f.is_ready());
-        assert!(writer.buf.is_empty());
+        assert_eq!(writer.buf.as_slice(), []);
         ChunkWriter::write_chunk(&mut writer, &mut cx, &[], false).unwrap();
         client_request.write_all(REQUEST).sync_resolve().unwrap();
 
