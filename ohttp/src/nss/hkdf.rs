@@ -13,7 +13,7 @@ use super::{
         },
     },
 };
-use crate::err::Res;
+use crate::{Hex, KeyData, err::Res};
 
 #[derive(Clone, Copy)]
 pub enum KeyMechanism {
@@ -102,8 +102,8 @@ impl Hkdf {
 
         let prk = SymKey::from_ptr(ptr)?;
         trace!(
-            "HKDF extract: salt={} ikm={ikm:?} prk={prk:?}",
-            hex::encode(salt),
+            "HKDF extract: salt={salt} ikm={ikm:?} prk={prk:?}",
+            salt = Hex(salt),
         );
         Ok(prk)
     }
@@ -138,8 +138,8 @@ impl Hkdf {
         };
         let okm = SymKey::from_ptr(ptr)?;
         trace!(
-            "HKDF expand_key: prk={prk:?} info={} okm={okm:?}",
-            hex::encode(info),
+            "HKDF expand_key: prk={prk:?} info={info} okm={okm:?}",
+            info = Hex(info),
         );
         Ok(okm)
     }
@@ -159,17 +159,17 @@ impl Hkdf {
         };
         let k = SymKey::from_ptr(ptr)?;
         trace!(
-            "HKDF expand_data: prk={prk:?} info={} okm={k:?}",
-            hex::encode(info),
+            "HKDF expand_data: prk={prk:?} info={info} okm={k:?}",
+            info = Hex(info),
         );
-        Ok(Vec::from(k.key_data()?))
+        k.key_data()
     }
 }
 
 #[cfg(test)]
 mod test {
     use super::{super::super::hpke::Kdf, Hkdf};
-    use crate::init;
+    use crate::{KeyData, init};
 
     fn sha256_example(
         ikm: &[u8],

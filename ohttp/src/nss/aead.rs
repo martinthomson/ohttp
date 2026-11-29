@@ -18,6 +18,7 @@ use super::{
     },
 };
 use crate::{
+    Hex,
     crypto::{Decrypt, Encrypt},
     err::{Error, Res},
     hpke::Aead as AeadId,
@@ -110,10 +111,7 @@ impl Aead {
         key: &SymKey,
         nonce_base: [u8; NONCE_LEN],
     ) -> Res<Self> {
-        trace!(
-            "New AEAD: key={key:?} nonce_base={}",
-            hex::encode(nonce_base)
-        );
+        trace!("New AEAD: key={key:?} nonce_base={n}", n = Hex(&nonce_base));
 
         let ptr = unsafe {
             PK11_CreateContextBySymKey(
@@ -228,11 +226,16 @@ impl Encrypt for Aead {
 
 #[cfg(test)]
 mod test {
+    use log::trace;
+
     use super::{
         super::{super::hpke::Aead as AeadId, init},
         Aead, Mode, NONCE_LEN, SequenceNumber,
     };
-    use crate::crypto::{Decrypt, Encrypt};
+    use crate::{
+        Hex,
+        crypto::{Decrypt, Encrypt},
+    };
 
     /// Check that the first invocation of encryption matches expected values.
     /// Also check decryption of the same.
@@ -384,7 +387,7 @@ mod test {
 
         for i in 1..5 {
             let ct = e.seal(&[], PT).unwrap();
-            println!("ct{i}: {}", hex::encode(&ct));
+            trace!("ct{i}: {}", Hex(&ct));
 
             let pt = d.open(&[], &ct).unwrap();
             assert_eq!(pt, PT);
