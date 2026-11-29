@@ -345,6 +345,9 @@ impl ChunkReader {
         let Self::Length { len, offset } = self else {
             return None;
         };
+        if *offset > 0 {
+            return None;
+        }
 
         let res = Self::read_fixed(src.as_mut(), cx, &mut len[..1], offset);
         if res.is_some() {
@@ -874,6 +877,7 @@ mod test {
     use crate::{
         ClientRequest, Error, KeyConfig, Server, SymmetricSuite,
         hpke::{Aead, Kdf, Kem},
+        stream::MAX_CHUNK_PLAINTEXT,
         test::{KEY_ID, REQUEST, RESPONSE, init, make_config},
     };
 
@@ -1077,6 +1081,55 @@ mod test {
         let (response_data, _) = read_wrapped(client_response, StutterDribble::new);
         assert_eq!(response_data, RESPONSE);
         trace!("Response: {}", hex::encode(response_data));
+    }
+
+    /// Read request and response chunks whose lengths are multi-byte varints
+    /// from a source that returns one byte at a time and blocks after every byte,
+    /// so that the length varint is split across polls.
+    /// The `dribble_in` test wraps the reader rather than the source
+    /// and `dribble_out` uses a source that is too short for multi-byte lengths.
+    /// Each body is a single chunk: the ciphertext is 16 bytes longer than the body.
+    /// 47 is the longest body with a one-byte length (control),
+    /// 48 is the shortest with a two-byte length,
+    /// and `MAX_CHUNK_PLAINTEXT` needs a four-byte length.
+    #[test]
+    fn dribble_read_large() {
+        const LARGE: &[u8] = &[7; MAX_CHUNK_PLAINTEXT];
+        init();
+
+        for len in [47, 48, 100, MAX_CHUNK_PLAINTEXT] {
+            trace!("Body length: {len}");
+            let msg = &LARGE[..len];
+
+            let server_config = make_config();
+            let server = Server::new(server_config).unwrap();
+            let encoded_config = server.config().encode().unwrap();
+
+            // The client sends a request.
+            let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
+            let (mut request_read, request_write) = Pipe::new();
+            let mut client_request = client.encapsulate_stream(request_write).unwrap();
+            client_request.write_all(msg).sync_resolve().unwrap();
+            client_request.close().sync_resolve().unwrap();
+            let enc_request = request_read.sync_read_to_end();
+
+            // The server receives a request, one byte at a time.
+            let enc_req_stream = StutterDribble::new(&enc_request[..]);
+            let mut server_request = server.decapsulate_stream(enc_req_stream);
+            assert_eq!(server_request.sync_read_to_end(), msg, "request {len}");
+
+            // The server sends a response.
+            let (mut response_read, response_write) = Pipe::new();
+            let mut server_response = server_request.response(response_write).unwrap();
+            server_response.write_all(msg).sync_resolve().unwrap();
+            server_response.close().sync_resolve().unwrap();
+            let enc_response = response_read.sync_read_to_end();
+
+            // The client receives a response, one byte at a time.
+            let enc_resp_stream = StutterDribble::new(&enc_response[..]);
+            let mut client_response = client_request.response(enc_resp_stream).unwrap();
+            assert_eq!(client_response.sync_read_to_end(), msg, "response {len}");
+        }
     }
 
     /// Run the `request_response` test, but do it with streams that are one byte apiece
