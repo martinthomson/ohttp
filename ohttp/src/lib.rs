@@ -597,6 +597,22 @@ mod test {
         }
     }
 
+    #[test]
+    fn request_response_rejects_tampered_ciphertext() {
+        init();
+        let server = Server::new(make_config()).unwrap();
+        let encoded = server.config().encode().unwrap();
+        let client = ClientRequest::from_encoded_config(&encoded).unwrap();
+        let (mut request, client_response) = client.encapsulate(REQUEST).unwrap();
+        let (_, server_response) = server.decapsulate(&request).unwrap();
+        *request.last_mut().unwrap() ^= 1;
+        assert!(server.decapsulate(&request).is_err());
+
+        let mut response = server_response.encapsulate(RESPONSE).unwrap();
+        *response.last_mut().unwrap() ^= 1;
+        assert!(client_response.decapsulate(&response).is_err());
+    }
+
     fn request_truncated(cut: usize) {
         init();
 
