@@ -19,6 +19,8 @@ mod rand;
 mod rh;
 #[cfg(feature = "stream")]
 pub mod stream;
+#[cfg(all(test, any(feature = "rust-hpke", nss_xwing_key_import)))]
+mod xwing_kat;
 
 use std::{
     cmp::max,
@@ -546,14 +548,28 @@ mod test {
         request_response_kem(Kem::P384Sha384);
     }
 
+    #[cfg(feature = "rust-hpke")]
     #[test]
     fn request_response_p521() {
         request_response_kem(Kem::P521Sha512);
     }
 
+    #[cfg(feature = "rust-hpke")]
     #[test]
     fn request_response_xwing() {
         request_response_kem(Kem::XWing);
+    }
+
+    #[cfg(feature = "nss")]
+    #[test]
+    fn nss_rejects_unsupported_key_generation() {
+        init();
+        for kem in [Kem::P521Sha512, Kem::XWing] {
+            assert!(matches!(
+                KeyConfig::new(KEY_ID, kem, SYMMETRIC.to_vec()),
+                Err(Error::Unsupported)
+            ));
+        }
     }
 
     #[test]
