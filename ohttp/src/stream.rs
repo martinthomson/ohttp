@@ -870,7 +870,7 @@ mod test {
     use pin_project::pin_project;
     use sync_async::{Dribble, Pipe, SplitAt, Stutter, SyncRead, SyncResolve, Unadapt};
 
-    use super::ChunkWriter;
+    use super::{ChunkWriter, HpkeConfig, INFO_REQUEST, build_info};
     use crate::{
         ClientRequest, Error, KeyConfig, Server, SymmetricSuite,
         hpke::{Aead, Kdf, Kem},
@@ -880,8 +880,19 @@ mod test {
     #[test]
     fn request_response() {
         init();
+        round_trip(make_config());
+    }
 
-        let server_config = make_config();
+    #[cfg(feature = "rust-hpke")]
+    #[test]
+    fn request_response_xwing() {
+        init();
+        for aead in [Aead::ChaCha20Poly1305, Aead::Aes128Gcm] {
+            round_trip(crate::test::make_gateway_config(Kem::XWing, aead));
+        }
+    }
+
+    fn round_trip(server_config: KeyConfig) {
         let server = Server::new(server_config).unwrap();
         let encoded_config = server.config().encode().unwrap();
         trace!("Config: {}", hex::encode(&encoded_config));
@@ -915,6 +926,38 @@ mod test {
         let response_buf = client_response.sync_read_to_end();
         assert_eq!(response_buf, RESPONSE);
         trace!("Response: {}", hex::encode(response_buf));
+    }
+
+    #[test]
+    fn request_rejects_unadvertised_parameters() {
+        init();
+        let server = Server::new(make_config()).unwrap();
+        let kem = Kem::X25519Sha256;
+        let kdf = Kdf::HkdfSha256;
+        let aead = Aead::Aes128Gcm;
+
+        for (key_id, kem, kdf, aead, expected) in [
+            (KEY_ID + 1, kem, kdf, aead, Error::KeyId),
+            (KEY_ID, Kem::XWing, kdf, aead, Error::InvalidKem),
+            (KEY_ID, kem, kdf, Aead::Aes256Gcm, Error::Unsupported),
+            (KEY_ID, kem, Kdf::HkdfSha384, aead, Error::Unsupported),
+        ] {
+            let config = HpkeConfig::new(kem, kdf, aead);
+            let mut info = build_info(INFO_REQUEST, key_id, config).unwrap();
+            info.push(0);
+            let request = &info[INFO_REQUEST.len() + 1..];
+            let error = server.decapsulate(request).err().unwrap();
+            assert_eq!(discriminant(&error), discriminant(&expected));
+
+            let error = server
+                .clone()
+                .decapsulate_stream(request)
+                .read(&mut [0])
+                .sync_resolve()
+                .unwrap_err();
+            let error = error.get_ref().unwrap().downcast_ref::<Error>().unwrap();
+            assert_eq!(discriminant(error), discriminant(&expected));
+        }
     }
 
     /// Run the `request_response` test, but do it with streams that are one byte apiece

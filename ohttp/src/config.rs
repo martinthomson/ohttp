@@ -281,8 +281,7 @@ impl KeyConfig {
         }
         let kdf_id = Kdf::try_from(r.read_u16::<NetworkEndian>()?)?;
         let aead_id = AeadId::try_from(r.read_u16::<NetworkEndian>()?)?;
-        let hpke_config = HpkeConfig::new(self.kem, kdf_id, aead_id);
-        Ok(hpke_config)
+        self.select(SymmetricSuite::new(kdf_id, aead_id))
     }
 }
 
