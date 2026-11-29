@@ -36,3 +36,8 @@ features = ["http"]
 path= "../ohttp"
 features = ["server"]
 default-features = false
+
+[dev-dependencies.ohttp]
+path= "../ohttp"
+features = ["client"]
+default-features = false

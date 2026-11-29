@@ -26,6 +26,10 @@ addresses in URLs, so don't bother with those (thanks `hyper`). The server only
 serves responses to `POST` requests at a path of `/`; anything else gets 406 or
 404 status codes in response.
 
+Repeat `--kem` to advertise several keys, for example
+`--kem=xwing --kem=x25519`. The server advertises them in argument order.
+The default is X25519. X-Wing requires the Rust HPKE backend.
+
 When it starts up the server prints a single line like this:
 
 ```
