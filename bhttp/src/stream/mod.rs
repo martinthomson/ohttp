@@ -534,14 +534,14 @@ mod test {
         // An indeterminate-length response with a single header field
         // and a body chunk that has a four-byte length.
         let mut buf = Vec::new();
-        let mut m = Message::response(StatusCode(OK));
+        let mut m = Message::response(StatusCode::OK);
         m.put_header(b"n", b"value");
         m.write_content(BODY);
         m.write_bhttp(Mode::IndeterminateLength, &mut buf).unwrap();
 
         let mut msg = Message::async_read(Dribble::new(&buf[..]));
         let hdr = msg.header().now_or_never().expect("not pending").unwrap();
-        assert_eq!(hdr.control(), &OK);
+        assert_eq!(hdr.control(), &StatusCode::OK);
         assert_eq!(hdr.get(b"n"), Some(&b"value"[..]));
 
         let mut body = Vec::new();
