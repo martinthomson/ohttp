@@ -152,6 +152,15 @@ impl Field {
         Ok(())
     }
 
+    /// Whether this field determines the framing of an HTTP/1.1 message.
+    /// Names are compared without regard to case because, unlike a name
+    /// that is read from HTTP/1.1, a name from BHTTP might not be lowercase.
+    #[cfg(feature = "http")]
+    fn is_framing(&self) -> bool {
+        self.name.eq_ignore_ascii_case(CONTENT_LENGTH)
+            || self.name.eq_ignore_ascii_case(TRANSFER_ENCODING)
+    }
+
     #[cfg(feature = "http")]
     pub fn obs_fold(&mut self, extra: &[u8]) {
         self.value.push(SP);
@@ -385,6 +394,19 @@ impl FieldSection {
     #[cfg(feature = "http")]
     pub fn write_http(&self, w: &mut impl io::Write) -> Res<()> {
         for f in &self.0 {
+            f.write_http(w)?;
+        }
+        w.write_all(b"\r\n")?;
+        Ok(())
+    }
+
+    /// Write the fields of an HTTP/1.1 message, without any field that
+    /// determines the framing of the message.  `Message::write_http()`
+    /// generates framing from the content of the message; the fields
+    /// are set by whoever produced the message and could contradict that.
+    #[cfg(feature = "http")]
+    fn write_http_unframed(&self, w: &mut impl io::Write) -> Res<()> {
+        for f in self.0.iter().filter(|f| !f.is_framing()) {
             f.write_http(w)?;
         }
         w.write_all(b"\r\n")?;
@@ -920,27 +942,36 @@ impl Message {
     }
 
     /// Write out an HTTP/1.1 message.
+    ///
+    /// The framing of the message is determined by its content and trailers:
+    /// chunked transfer coding is used if there are trailers, otherwise
+    /// `Content-Length` describes any content.  Any `Content-Length` and
+    /// `Transfer-Encoding` fields in the message are not written out.
     #[cfg(feature = "http")]
     pub fn write_http(&self, w: &mut impl io::Write) -> Res<()> {
         for info in &self.informational {
             ControlData::Response(info.status()).write_http(w)?;
-            info.fields().write_http(w)?;
+            info.fields().write_http_unframed(w)?;
         }
         self.header.control.write_http(w)?;
-        if !self.content.is_empty() {
-            if self.trailer.is_empty() {
-                write!(w, "Content-Length: {}\r\n", self.content.len())?;
-            } else {
-                w.write_all(b"Transfer-Encoding: chunked\r\n")?;
-            }
+        let chunked = !self.trailer.is_empty();
+        if chunked {
+            w.write_all(b"Transfer-Encoding: chunked\r\n")?;
+        } else if !self.content.is_empty() || self.header.iter().any(Field::is_framing) {
+            // An empty message that had a framing field still gets a length,
+            // so that it remains delimited.
+            write!(w, "Content-Length: {}\r\n", self.content.len())?;
         }
-        self.header.write_http(w)?;
+        self.header.write_http_unframed(w)?;
 
-        if self.header.is_chunked() {
-            write!(w, "{:x}\r\n", self.content.len())?;
-            w.write_all(&self.content)?;
-            w.write_all(b"\r\n0\r\n")?;
-            self.trailer.write_http(w)?;
+        if chunked {
+            if !self.content.is_empty() {
+                write!(w, "{:x}\r\n", self.content.len())?;
+                w.write_all(&self.content)?;
+                w.write_all(b"\r\n")?;
+            }
+            w.write_all(b"0\r\n")?;
+            self.trailer.write_http_unframed(w)?;
         } else {
             w.write_all(&self.content)?;
         }
