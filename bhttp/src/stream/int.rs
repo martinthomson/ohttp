@@ -31,20 +31,21 @@ impl<S: AsyncRead + Unpin, const N: usize> Future for ReadUint<S, N> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        match pin!(this.src).poll_read(cx, &mut this.v[*this.read..]) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(count)) => {
-                if count == 0 {
-                    return Poll::Ready(Err(Error::Truncated));
+        // Loop on a short read: only `src` can arrange for the task to be woken.
+        loop {
+            match pin!(&mut *this.src).poll_read(cx, &mut this.v[*this.read..]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(count)) => {
+                    if count == 0 {
+                        return Poll::Ready(Err(Error::Truncated));
+                    }
+                    *this.read += count;
+                    if *this.read == 8 {
+                        return Poll::Ready(Ok(u64::from_be_bytes(*this.v)));
+                    }
                 }
-                *this.read += count;
-                if *this.read == 8 {
-                    Poll::Ready(Ok(u64::from_be_bytes(*this.v)))
-                } else {
-                    Poll::Pending
-                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(Error::from(e))),
             }
-            Poll::Ready(Err(e)) => Poll::Ready(Err(Error::from(e))),
         }
     }
 }
@@ -138,7 +139,8 @@ pub fn read_varint<S>(src: S) -> ReadVarint<S> {
 
 #[cfg(test)]
 mod test {
-    use sync_async::SyncResolve;
+    use futures::FutureExt;
+    use sync_async::{Dribble, SyncResolve};
 
     use crate::{
         err::Error,
@@ -217,6 +219,18 @@ mod test {
             assert_eq!(Some(v), fut.sync_resolve().unwrap());
             let s = fut.stream();
             assert_eq!(*s, []);
+        }
+    }
+
+    /// A single poll is enough if the source is always ready, even if reads are short.
+    #[test]
+    fn read_varint_short_reads() {
+        for &v in VARINTS {
+            let mut buf = Vec::new();
+            sync_write_varint(v, &mut buf).unwrap();
+            let fut = read_varint(Dribble::new(&buf[..]));
+            let out = fut.now_or_never().expect("not pending").unwrap();
+            assert_eq!(Some(v), out);
         }
     }
 

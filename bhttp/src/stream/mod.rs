@@ -291,7 +291,8 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
                 Poll::Ready(Err(e)) => return Some(Poll::Ready(Err(e))),
             }
         }
-        if *read < 8 {
+        // Loop on a short read: only `src` can arrange for the task to be woken.
+        while *read < 8 {
             match src.as_mut().poll_read(cx, &mut buf[*read..]) {
                 Poll::Pending => return Some(Poll::Pending),
                 Poll::Ready(Ok(0)) => return Some(poll_error(Error::Truncated)),
@@ -411,10 +412,10 @@ impl AsyncReadMessage for Message {
 mod test {
     use std::pin::pin;
 
-    use futures::TryStreamExt;
+    use futures::{AsyncReadExt, FutureExt, TryStreamExt};
     use sync_async::{Dribble, SyncRead, SyncResolve, SyncTryCollect};
 
-    use crate::{Error, Message, stream::AsyncReadMessage};
+    use crate::{Error, Message, Mode, StatusCode, stream::AsyncReadMessage};
 
     // Example from Section 5.1 of RFC 9292.
     const REQUEST1: &[u8] = &[
@@ -521,6 +522,35 @@ mod test {
         let mut body = pin!(msg.body().unwrap());
         assert_eq!(body.sync_read_to_end(), b"");
         let trailer = pin!(msg.trailer()).sync_resolve().unwrap();
+        assert!(trailer.is_empty());
+    }
+
+    /// A single poll is enough if the source is always ready, even if reads are short.
+    #[test]
+    fn short_reads() {
+        const BODY: &[u8] = &[0x5a; 64];
+        const OK: u16 = 200;
+
+        // An indeterminate-length response with a single header field
+        // and a body chunk that has a four-byte length.
+        let mut buf = Vec::new();
+        let mut m = Message::response(StatusCode(OK));
+        m.put_header(b"n", b"value");
+        m.write_content(BODY);
+        m.write_bhttp(Mode::IndeterminateLength, &mut buf).unwrap();
+
+        let mut msg = Message::async_read(Dribble::new(&buf[..]));
+        let hdr = msg.header().now_or_never().expect("not pending").unwrap();
+        assert_eq!(hdr.control(), &OK);
+        assert_eq!(hdr.get(b"n"), Some(&b"value"[..]));
+
+        let mut body = Vec::new();
+        let mut reader = msg.body().unwrap();
+        let res = reader.read_to_end(&mut body).now_or_never();
+        res.expect("not pending").unwrap();
+        assert_eq!(body, BODY);
+
+        let trailer = msg.trailer().now_or_never().expect("not pending").unwrap();
         assert!(trailer.is_empty());
     }
 

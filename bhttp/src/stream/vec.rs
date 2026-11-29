@@ -83,17 +83,18 @@ impl<S: AsyncRead + Unpin> Future for ReadVec<S> {
             return Poll::Pending;
         };
 
-        let offset = buf.len() - *remaining;
-        match pin!(src).poll_read(cx, &mut buf[offset..]) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(e)) => Poll::Ready(Err(Error::from(e))),
-            Poll::Ready(Ok(0)) => Poll::Ready(Err(Error::Truncated)),
-            Poll::Ready(Ok(c)) => {
-                *remaining -= c;
-                if *remaining > 0 {
-                    Poll::Pending
-                } else {
-                    Poll::Ready(Ok(Some(mem::take(buf))))
+        // Loop on a short read: only `src` can arrange for the task to be woken.
+        loop {
+            let offset = buf.len() - *remaining;
+            match pin!(&mut *src).poll_read(cx, &mut buf[offset..]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(Error::from(e))),
+                Poll::Ready(Ok(0)) => return Poll::Ready(Err(Error::Truncated)),
+                Poll::Ready(Ok(c)) => {
+                    *remaining -= c;
+                    if *remaining == 0 {
+                        return Poll::Ready(Ok(Some(mem::take(buf))));
+                    }
                 }
             }
         }
@@ -119,8 +120,8 @@ mod test {
         task::{Context, Poll},
     };
 
-    use futures::AsyncRead;
-    use sync_async::SyncResolve;
+    use futures::{AsyncRead, FutureExt};
+    use sync_async::{Dribble, SyncResolve};
 
     use crate::{Error, rw::write_varint as sync_write_varint, stream::vec::read_vec};
 
@@ -153,6 +154,16 @@ mod test {
                 assert_eq!(*fut.stream(), []);
             }
         }
+    }
+
+    /// A single poll is enough if the source is always ready, even if reads are short.
+    #[test]
+    fn short_reads() {
+        const LEN: usize = 20;
+        let buf = fill(LEN);
+        let fut = read_vec(Dribble::new(&buf[..]));
+        let out = fut.now_or_never().expect("not pending").unwrap().unwrap();
+        assert_eq!(out, [FILL_VALUE; LEN]);
     }
 
     #[test]
