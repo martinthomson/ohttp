@@ -68,12 +68,10 @@ fn generate_reply(
 ) -> Res<Vec<u8>> {
     let ohttp = ohttp_ref.lock().unwrap();
     let (request, server_response) = ohttp.decapsulate(enc_request)?;
-    let response = write_target_reply(&request, mode)?;
-    let enc_response = server_response.encapsulate(&response)?;
-    Ok(enc_response)
+    Ok(server_response.encapsulate(&write_target_reply(&request, mode)?)?)
 }
 
-fn write_target_reply(request: &[u8], mode: Mode) -> Res<Vec<u8>> {
+fn write_target_reply(request: &[u8], mode: Mode) -> Result<Vec<u8>, bhttp::Error> {
     let bin_request = Message::read_bhttp(&mut Cursor::new(request))?;
 
     let mut bin_response = Message::response(StatusCode::OK);
@@ -127,8 +125,7 @@ fn new_server() -> Res<OhttpServer> {
             SymmetricSuite::new(Kdf::HkdfSha256, Aead::ChaCha20Poly1305),
         ],
     )?;
-    let ohttp = OhttpServer::new(config)?;
-    Ok(ohttp)
+    Ok(OhttpServer::new(config)?)
 }
 
 fn gateway_filter(
@@ -149,7 +146,7 @@ async fn tls_connections(
     let tls_config = Arc::new(load_tls_config(&args.certificate, &args.key)?);
     let acceptor = TlsAcceptor::from(tls_config);
     let listener = TcpListener::bind(args.address).await?;
-    let incoming = TcpListenerStream::new(listener).filter_map(move |conn| {
+    Ok(TcpListenerStream::new(listener).filter_map(move |conn| {
         let acceptor = acceptor.clone();
         async move {
             match conn {
@@ -163,8 +160,7 @@ async fn tls_connections(
                 Err(e) => Some(Err(e)),
             }
         }
-    });
-    Ok(incoming)
+    }))
 }
 
 #[tokio::main]
@@ -178,8 +174,7 @@ async fn main() -> Res<()> {
         "Config: {}",
         hex::encode(KeyConfig::encode_list(&[ohttp.config()])?)
     );
-    let mode = args.mode();
-    let filter = gateway_filter(ohttp, mode);
+    let filter = gateway_filter(ohttp, args.mode());
     let incoming = tls_connections(&args).await?;
     warp::serve(filter).serve_incoming(incoming).await;
 
