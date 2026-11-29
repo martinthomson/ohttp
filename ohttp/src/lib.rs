@@ -116,11 +116,16 @@ impl ClientRequest {
     }
 
     /// Reads an encoded list of configurations and constructs a single use client sender
-    /// from the first supported configuration.
+    /// from the first supported X-Wing configuration, or the first supported configuration
+    /// if the list has no supported X-Wing configuration.
     /// See `KeyConfig::decode_list` for the structure details.
     pub fn from_encoded_config_list(encoded_config_list: &[u8]) -> Res<Self> {
         let configs = KeyConfig::decode_list(encoded_config_list)?;
-        if let Some(mut config) = configs.into_iter().next() {
+        let preferred = configs
+            .iter()
+            .position(|config| config.kem == hpke::Kem::XWing)
+            .unwrap_or(0);
+        if let Some(mut config) = configs.into_iter().nth(preferred) {
             Self::from_config(&mut config)
         } else {
             Err(Error::Unsupported)
@@ -724,5 +729,48 @@ mod test {
 
         let response = client_response.decapsulate(&enc_response).unwrap();
         assert_eq!(&response[..], RESPONSE);
+    }
+
+    #[test]
+    fn request_from_config_list_prefers_x_wing() {
+        init();
+        let first = make_config();
+        let mut second = first.clone();
+        second.key_id += 1;
+        let classical = KeyConfig::encode_list(&[&first, &second]).unwrap();
+        let select = |encoded: &[u8]| {
+            let client = ClientRequest::from_encoded_config_list(encoded).unwrap();
+            (client.key_id, client.config.kem())
+        };
+        assert_eq!(select(&classical), (KEY_ID, KEM));
+
+        #[cfg(feature = "rust-hpke")]
+        {
+            let xwing = KeyConfig::new(KEY_ID + 2, Kem::XWing, SYMMETRIC.to_vec()).unwrap();
+            let mut second_xwing = xwing.clone();
+            second_xwing.key_id += 1;
+            for configs in [
+                [&first, &xwing, &second_xwing],
+                [&xwing, &first, &second_xwing],
+            ] {
+                let list = KeyConfig::encode_list(&configs).unwrap();
+                assert_eq!(select(&list), (xwing.key_id, Kem::XWing));
+            }
+        }
+
+        let mut invalid = classical.clone();
+        invalid.extend_from_slice(&[0, 3, KEY_ID]);
+        invalid.extend_from_slice(&u16::from(Kem::XWing).to_be_bytes());
+        assert!(matches!(
+            ClientRequest::from_encoded_config_list(&invalid),
+            Err(Error::Io(e)) if e.kind() == ErrorKind::UnexpectedEof
+        ));
+
+        let mut truncated = classical;
+        truncated.extend_from_slice(&[0, 1]);
+        assert!(matches!(
+            ClientRequest::from_encoded_config_list(&truncated),
+            Err(Error::Truncated)
+        ));
     }
 }
