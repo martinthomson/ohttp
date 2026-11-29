@@ -861,7 +861,7 @@ mod test {
     use std::{
         io::{Error as IoError, ErrorKind, Result as IoResult},
         mem::discriminant,
-        pin::Pin,
+        pin::{Pin, pin},
         task::{Context, Poll},
     };
 
@@ -871,7 +871,9 @@ mod test {
     };
     use log::trace;
     use pin_project::pin_project;
-    use sync_async::{Dribble, Pipe, SplitAt, Stutter, SyncRead, SyncResolve, Unadapt};
+    use sync_async::{
+        Dribble, Pipe, SplitAt, Stutter, SyncRead, SyncResolve, Unadapt, noop_context,
+    };
 
     use super::ChunkWriter;
     use crate::{
@@ -1278,7 +1280,7 @@ mod test {
         let (mut server_response, mut response_read, client_request) = exchange(make_config());
         server_response.write_all(b"one").sync_resolve().unwrap();
         // Bypass the check in `poll_write` to produce an empty non-final chunk.
-        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut cx = noop_context();
         let mut writer = Pin::new(&mut server_response.writer).project();
         ChunkWriter::write_chunk(&mut writer, &mut cx, &[], false).unwrap();
         server_response.write_all(b"two").sync_resolve().unwrap();
@@ -1345,6 +1347,37 @@ mod test {
                 Err(e) => break e,
             }
         }
+    }
+
+    /// Check that zero-length chunks are treated as invalid.
+    #[test]
+    fn dos_zero_length() {
+        init();
+        let server_config = make_config();
+        let server = Server::new(server_config).unwrap();
+        let encoded_config = server.config().encode().unwrap();
+        let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
+        let (request_read, request_write) = Pipe::new();
+        let mut client_request = client.encapsulate_stream(request_write).unwrap();
+
+        let mut writer = Pin::new(&mut client_request.writer).project();
+        let mut cx = noop_context();
+
+        // Write out a zero-length chunk before finalizing the request.
+        let f = ChunkWriter::flush(&mut writer, &mut cx);
+        assert!(f.is_ready());
+        assert!(writer.buf.is_empty());
+        ChunkWriter::write_chunk(&mut writer, &mut cx, &[], false).unwrap();
+        client_request.write_all(REQUEST).sync_resolve().unwrap();
+
+        let mut buf = Vec::new();
+        let mut server_request = server.decapsulate_stream(request_read);
+        let fut = server_request.read_to_end(&mut buf);
+        let err = pin!(fut).sync_resolve().unwrap_err();
+        assert!(matches!(
+            err.get_ref().unwrap().downcast_ref().unwrap(),
+            Error::EmptyChunk
+        ));
     }
 
     /// Check that two errors are the same `Error`.

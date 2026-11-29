@@ -12,35 +12,8 @@ use futures::{
 };
 use pin_project::pin_project;
 
-fn noop_context() -> Context<'static> {
-    use std::{
-        ptr::null,
-        task::{RawWaker, RawWakerVTable, Waker},
-    };
-
-    const fn noop_raw_waker() -> RawWaker {
-        unsafe fn noop_clone(_data: *const ()) -> RawWaker {
-            noop_raw_waker()
-        }
-
-        unsafe fn noop(_data: *const ()) {}
-
-        const NOOP_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(noop_clone, noop, noop, noop);
-        RawWaker::new(null(), &NOOP_WAKER_VTABLE)
-    }
-
-    pub fn noop_waker_ref() -> &'static Waker {
-        #[repr(transparent)]
-        struct SyncRawWaker(RawWaker);
-        unsafe impl Sync for SyncRawWaker {}
-
-        static NOOP_WAKER_INSTANCE: SyncRawWaker = SyncRawWaker(noop_raw_waker());
-
-        // SAFETY: `Waker` is #[repr(transparent)] over its `RawWaker`.
-        unsafe { &*(std::ptr::addr_of!(NOOP_WAKER_INSTANCE.0).cast()) }
-    }
-
-    Context::from_waker(noop_waker_ref())
+pub fn noop_context<'a>() -> Context<'a> {
+    Context::from_waker(std::task::Waker::noop())
 }
 
 /// Drives the given future (`f`) until it resolves.
