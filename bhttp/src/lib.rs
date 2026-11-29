@@ -19,7 +19,9 @@ pub mod stream;
 pub use err::Error;
 use err::Res;
 #[cfg(feature = "http")]
-use parse::{COLON, SEMICOLON, SLASH, SP, downcase, is_ows, read_line, split_at};
+use parse::{
+    COLON, SEMICOLON, SLASH, SP, downcase, is_ows, is_request_target, is_token, read_line, split_at,
+};
 use parse::{COMMA, index_of, trim_ows};
 use rw::{read_varint, read_vec, write_len, write_varint, write_vec};
 
@@ -585,6 +587,11 @@ impl ControlData {
                 authority,
                 path,
             } => {
+                // These values could come from a peer, so don't let them
+                // change the structure of the message.
+                if !is_token(method) || !is_request_target(scheme, authority, path) {
+                    return Err(Error::InvalidControlData);
+                }
                 w.write_all(method)?;
                 w.write_all(b" ")?;
                 if !authority.is_empty() {
@@ -1010,7 +1017,10 @@ impl Message {
 impl std::fmt::Debug for Message {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
         let mut buf = Vec::new();
-        self.write_http(&mut buf).map_err(|_| std::fmt::Error)?;
-        write!(f, "{:?}", String::from_utf8_lossy(&buf))
+        match self.write_http(&mut buf) {
+            Ok(()) => write!(f, "{:?}", String::from_utf8_lossy(&buf)),
+            // Returning an error from here would cause `format!` to panic.
+            Err(e) => write!(f, "<{e}>"),
+        }
     }
 }

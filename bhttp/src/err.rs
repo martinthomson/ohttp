@@ -10,6 +10,9 @@ pub enum Error {
     ExpectedResponse,
     #[error("a field contained an integer value that was out of range: {0}")]
     IntRange(#[from] std::num::TryFromIntError),
+    #[cfg(feature = "http")]
+    #[error("the control data of a request contains invalid data")]
+    InvalidControlData,
     #[error("the mode of the message was invalid")]
     InvalidMode,
     #[error("the status code of a response needs to be in 100..=599")]

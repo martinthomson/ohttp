@@ -36,6 +36,35 @@ pub fn trim_ows(v: &[u8]) -> &[u8] {
 }
 
 #[cfg(feature = "http")]
+pub fn is_token(v: &[u8]) -> bool {
+    !v.is_empty()
+        && v.iter()
+            .all(|x| x.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(x))
+}
+
+/// Whether writing these values one after the other produces a request target
+/// in origin-form, absolute-form, or asterisk-form (RFC 9112, Section 3.2).
+/// The scheme is only written if there is an authority.
+#[cfg(feature = "http")]
+pub fn is_request_target(scheme: &[u8], authority: &[u8], path: &[u8]) -> bool {
+    // A request target cannot contain whitespace, controls, or non-ASCII bytes.
+    let visible = |v: &[u8]| v.iter().all(u8::is_ascii_graphic);
+    if authority.is_empty() {
+        return path == b"*" || (path.first() == Some(&SLASH) && visible(path));
+    }
+    scheme.first().is_some_and(u8::is_ascii_alphabetic)
+        && scheme
+            .iter().skip(1)
+            .all(|x| x.is_ascii_alphanumeric() || b"+-.".contains(x))
+        && visible(authority)
+        // These would end the authority early, or (for '@') move its start.
+        && !authority.iter().any(|x| b"/?#@\\".contains(x))
+        // The authority ends where the path starts.
+        && matches!(path.first(), None | Some(b'/' | b'?'))
+        && visible(path)
+}
+
+#[cfg(feature = "http")]
 pub fn downcase(n: &mut [u8]) {
     for i in n {
         if *i >= 0x41 && *i <= 0x5a {

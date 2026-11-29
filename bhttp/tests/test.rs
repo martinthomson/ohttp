@@ -250,3 +250,87 @@ fn oversized_max() {
     let e = Message::read_bhttp(&mut Cursor::new(REQUEST)).unwrap_err();
     assert!(matches!(e, Error::Truncated));
 }
+
+fn request_to_http(control: [&[u8]; 4]) -> (Message, Result<Vec<u8>, Error>) {
+    let [method, scheme, authority, path] = control.map(Vec::from);
+    let m = Message::request(method, scheme, authority, path);
+    let mut buf = Vec::new();
+    let res = m.write_http(&mut buf).map(|()| buf);
+    (m, res)
+}
+
+/// Control data that doesn't make a valid request line is not written.
+#[test]
+fn invalid_control_data_to_http() {
+    const SMUGGLED: &[u8] = b"/ HTTP/1.1\r\nHost: example.com\r\n\r\nGET /other";
+    const INVALID: &[[&[u8]; 4]] = &[
+        // Whitespace and controls would end the request target or the line.
+        [b"GET", b"https", b"example.com", SMUGGLED],
+        [b"GET", b"https", b"", SMUGGLED],
+        [b"GET", b"https", b"example.com", b"/a b"],
+        [b"GET", b"https", b"example.com", b"/a\tb"],
+        [b"GET", b"https", b"example.com", b"/a\rb"],
+        [b"GET", b"https", b"example.com", b"/a\0b"],
+        [b"GET", b"https", b"example.com", b"/a\xa0b"],
+        [b"GET", b"https", b"example.com\r\nx: y", b"/"],
+        [b"GET", b"https", b"example.com /other", b"/"],
+        [b"GET /other HTTP/1.1\r\nx:", b"https", b"example.com", b"/"],
+        [b"GET /other", b"https", b"", b"/"],
+        [b"", b"https", b"", b"/"],
+        // The scheme and path can't change what the authority is.
+        [b"GET", b"https://other.example/?", b"example.com", b"/"],
+        [b"GET", b"", b"example.com", b"/"],
+        [b"GET", b"https", b"example.com", b".other.example/"],
+        [b"GET", b"https", b"example.com", b"@other.example/"],
+        [b"GET", b"https", b"example.com", b":8443/"],
+        [b"OPTIONS", b"https", b"example.com", b"*"],
+        // Nor can the authority contain anything else.
+        [b"GET", b"https", b"other.example/.example.com", b"/"],
+        [b"GET", b"https", b"other.example?.example.com", b"/"],
+        [b"GET", b"https", b"other.example#.example.com", b"/"],
+        [b"GET", b"https", b"other.example\\.example.com", b"/"],
+        [b"GET", b"https", b"example.com@other.example", b"/"],
+        // Without an authority, the path is the entire request target.
+        [b"GET", b"https", b"", b""],
+        [b"GET", b"https", b"", b"?a"],
+        [b"GET", b"https", b"", b"http://other.example/"],
+    ];
+
+    for control in INVALID {
+        let (m, res) = request_to_http(*control);
+        assert!(matches!(res, Err(Error::InvalidControlData)));
+        // Formatting still works and reports the error.
+        assert!(format!("{m:?}").contains("cannot be written"));
+    }
+}
+
+#[test]
+fn valid_control_data_to_http() {
+    const VALID: &[([&[u8]; 4], &[u8])] = &[
+        (
+            [b"GET", b"https", b"", b"/a?b=c"],
+            b"GET /a?b=c HTTP/1.1\r\n\r\n",
+        ),
+        (
+            [b"OPTIONS", b"https", b"", b"*"],
+            b"OPTIONS * HTTP/1.1\r\n\r\n",
+        ),
+        (
+            [b"OPTIONS", b"https", b"example.com", b""],
+            b"OPTIONS https://example.com HTTP/1.1\r\n\r\n",
+        ),
+        (
+            [b"GET", b"https", b"example.com", b"?a"],
+            b"GET https://example.com?a HTTP/1.1\r\n\r\n",
+        ),
+        (
+            [b"M-SEARCH", b"coap+tcp", b"[::1]:8443", b"/a?b=/c"],
+            b"M-SEARCH coap+tcp://[::1]:8443/a?b=/c HTTP/1.1\r\n\r\n",
+        ),
+    ];
+
+    for (control, http) in VALID {
+        let (_, res) = request_to_http(*control);
+        assert_eq!(res.unwrap(), *http);
+    }
+}
