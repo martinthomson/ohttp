@@ -15,13 +15,16 @@ printf "\n\nReported by oss-scanner as $n" > "$d/COMMIT_TEMPLATE"
 t="$(git rev-parse --show-toplevel)"
 w="$d/worktree"
 
+g="$(git rev-parse --git-common-dir)"
+h="$g/hooks/prepare-commit-msg"
+[[ -e "$h" ]] || { cd "$g/hooks"; ln -s ../../.oss-scanner/prepare-commit-msg; }
+
 [[ "$(git rev-parse main)" == "$(git rev-parse @)" ]] || ! echo "Not on main"
 
 cd "$t"
 git pull
 git worktree add -b "$n" "$w" main
 cd "$w"
-git config branch."$n".commit.template "$d/COMMIT_TEMPLATE"
 
 ln -s "$t/target" target
 ./pre-commit all

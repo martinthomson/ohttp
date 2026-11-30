@@ -1,0 +1,5 @@
+#!/bin/sh
+if [ -z "$2" ] && [ "$(git rev-parse --is-inside-work-tree)" = "true" ]; then
+    t="$(git rev-parse --show-toplevel)/../COMMIT_TEMPLATE"
+    [ -e "$t" ] && cat "$t" >> "$1"
+fi
