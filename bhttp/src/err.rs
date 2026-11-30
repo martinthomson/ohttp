@@ -4,6 +4,8 @@ pub enum Error {
     ConnectUnsupported,
     #[error("a field contained invalid Unicode: {0}")]
     CharacterEncoding(#[from] std::str::Utf8Error),
+    #[error("a field had an empty name")]
+    EmptyFieldName,
     #[error("read a response when expecting a request")]
     ExpectedRequest,
     #[error("read a request when expecting a response")]

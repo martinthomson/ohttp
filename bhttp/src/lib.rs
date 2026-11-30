@@ -1,6 +1,8 @@
 #![deny(warnings, clippy::pedantic)]
 #![allow(clippy::missing_errors_doc)] // Too lazy to document these.
 
+#[cfg(feature = "http")]
+use std::collections::HashSet;
 use std::{
     borrow::BorrowMut,
     io,
@@ -117,13 +119,19 @@ impl TryFrom<u64> for Mode {
 
 /// A single HTTP field.
 pub struct Field {
+    /// The name of a field. Never empty.
     name: Vec<u8>,
     value: Vec<u8>,
 }
 
 impl Field {
+    /// Create a new field.
+    ///
+    /// # Panics
+    /// When `name` is empty.
     #[must_use]
     pub fn new(name: Vec<u8>, value: Vec<u8>) -> Self {
+        assert!(!name.is_empty(), "field name is empty");
         Self { name, value }
     }
 
@@ -150,6 +158,15 @@ impl Field {
         write_vec(&self.name, w)?;
         write_vec(&self.value, w)?;
         Ok(())
+    }
+
+    /// Whether this field determines the framing of an HTTP/1.1 message.
+    /// Names are compared without regard to case because, unlike a name
+    /// that is read from HTTP/1.1, a name from BHTTP might not be lowercase.
+    #[cfg(feature = "http")]
+    fn is_framing(&self) -> bool {
+        self.name.eq_ignore_ascii_case(CONTENT_LENGTH)
+            || self.name.eq_ignore_ascii_case(TRANSFER_ENCODING)
     }
 
     #[cfg(feature = "http")]
@@ -206,6 +223,10 @@ impl FieldSection {
         })
     }
 
+    /// Add a field.
+    ///
+    /// # Panics
+    /// When `name` is empty.
     pub fn put(&mut self, name: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) {
         self.0.push(Field::new(name.into(), value.into()));
     }
@@ -249,13 +270,11 @@ impl FieldSection {
             b"transfer-encoding",
             b"upgrade",
         ];
-        let mut listed = Vec::new();
+        let mut listed = HashSet::new();
         let mut track = |n| {
             let mut name = Vec::from(trim_ows(n));
             downcase(&mut name);
-            if !listed.contains(&name) {
-                listed.push(name);
-            }
+            listed.insert(name);
         };
 
         for f in self
@@ -271,9 +290,8 @@ impl FieldSection {
             track(v);
         }
 
-        self.0.retain(|f| {
-            !SHOULD_REMOVE.contains(&f.name()) && listed.iter().all(|x| &x[..] != f.name())
-        });
+        self.0
+            .retain(|f| !SHOULD_REMOVE.contains(&f.name()) && !listed.contains(f.name()));
     }
 
     #[cfg(feature = "http")]
@@ -285,6 +303,9 @@ impl FieldSection {
             e
         } else if let Some((n, v)) = split_at(COLON, line) {
             let mut name = Vec::from(trim_ows(&n));
+            if name.is_empty() {
+                return Err(Error::EmptyFieldName);
+            }
             downcase(&mut name);
             let value = Vec::from(trim_ows(&v));
             Field::new(name, value)
@@ -385,6 +406,19 @@ impl FieldSection {
     #[cfg(feature = "http")]
     pub fn write_http(&self, w: &mut impl io::Write) -> Res<()> {
         for f in &self.0 {
+            f.write_http(w)?;
+        }
+        w.write_all(b"\r\n")?;
+        Ok(())
+    }
+
+    /// Write the fields of an HTTP/1.1 message, without any field that
+    /// determines the framing of the message.  `Message::write_http()`
+    /// generates framing from the content of the message; the fields
+    /// are set by whoever produced the message and could contradict that.
+    #[cfg(feature = "http")]
+    fn write_http_unframed(&self, w: &mut impl io::Write) -> Res<()> {
+        for f in self.0.iter().filter(|f| !f.is_framing()) {
             f.write_http(w)?;
         }
         w.write_all(b"\r\n")?;
@@ -796,11 +830,17 @@ impl Message {
     }
 
     /// Set a header field value.
+    ///
+    /// # Panics
+    /// When `name` is empty.
     pub fn put_header(&mut self, name: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) {
         self.header.put(name, value);
     }
 
     /// Set a trailer field value.
+    ///
+    /// # Panics
+    /// When `name` is empty.
     pub fn put_trailer(&mut self, name: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) {
         self.trailer.put(name, value);
     }
@@ -920,27 +960,36 @@ impl Message {
     }
 
     /// Write out an HTTP/1.1 message.
+    ///
+    /// The framing of the message is determined by its content and trailers:
+    /// chunked transfer coding is used if there are trailers, otherwise
+    /// `Content-Length` describes any content.  Any `Content-Length` and
+    /// `Transfer-Encoding` fields in the message are not written out.
     #[cfg(feature = "http")]
     pub fn write_http(&self, w: &mut impl io::Write) -> Res<()> {
         for info in &self.informational {
             ControlData::Response(info.status()).write_http(w)?;
-            info.fields().write_http(w)?;
+            info.fields().write_http_unframed(w)?;
         }
         self.header.control.write_http(w)?;
-        if !self.content.is_empty() {
-            if self.trailer.is_empty() {
-                write!(w, "Content-Length: {}\r\n", self.content.len())?;
-            } else {
-                w.write_all(b"Transfer-Encoding: chunked\r\n")?;
-            }
+        let chunked = !self.trailer.is_empty();
+        if chunked {
+            w.write_all(b"Transfer-Encoding: chunked\r\n")?;
+        } else if !self.content.is_empty() || self.header.iter().any(Field::is_framing) {
+            // An empty message that had a framing field still gets a length,
+            // so that it remains delimited.
+            write!(w, "Content-Length: {}\r\n", self.content.len())?;
         }
-        self.header.write_http(w)?;
+        self.header.write_http_unframed(w)?;
 
-        if self.header.is_chunked() {
-            write!(w, "{:x}\r\n", self.content.len())?;
-            w.write_all(&self.content)?;
-            w.write_all(b"\r\n0\r\n")?;
-            self.trailer.write_http(w)?;
+        if chunked {
+            if !self.content.is_empty() {
+                write!(w, "{:x}\r\n", self.content.len())?;
+                w.write_all(&self.content)?;
+                w.write_all(b"\r\n")?;
+            }
+            w.write_all(b"0\r\n")?;
+            self.trailer.write_http_unframed(w)?;
         } else {
             w.write_all(&self.content)?;
         }
