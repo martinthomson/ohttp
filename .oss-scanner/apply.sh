@@ -25,6 +25,6 @@ ln -s "$t/target" target
 patch -p1 < "$p"
 
 printf "\n\nReported by oss-scanner as $n" > "$d/COMMIT_TEMPLATE"
-git -C "$w" config commit.template "$d/COMMIT_TEMPLATE"
+git -C "$w" config branch."$n".commit.template "$d/COMMIT_TEMPLATE"
 
 hash code && code "$w" -g "$d/REPORT.md"

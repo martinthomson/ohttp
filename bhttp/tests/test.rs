@@ -3,7 +3,7 @@
 
 use std::{io::Cursor, mem::drop};
 
-use bhttp::{Error, Field, Message, Mode};
+use bhttp::{Error, Field, Message, Mode, StatusCode};
 
 const CHUNKED_HTTP: &[u8] = b"HTTP/1.1 200 OK\r\n\
                               Transfer-Encoding: camel, chunked\r\n\
@@ -281,4 +281,72 @@ fn empty_field_name_trailer() {
 #[should_panic(expected = "field name is empty")]
 fn empty_field_name_new() {
     _ = Field::new(Vec::new(), b"value".to_vec());
+}
+
+/// Framing fields in a message are not copied to HTTP/1.1,
+/// which is framed according to the content of the message.
+#[test]
+fn framing_fields_not_copied() {
+    let mut m = Message::request(
+        b"POST".to_vec(),
+        b"https".to_vec(),
+        Vec::new(),
+        b"/".to_vec(),
+    );
+    m.put_header("host", "example.com");
+    m.put_header("content-length", "200");
+    m.put_header("Content-Length", "300");
+    m.put_header("transfer-encoding", "chunked");
+    m.put_header("Transfer-Encoding", "chunked");
+    let mut buf = Vec::new();
+    m.write_http(&mut buf).unwrap();
+    assert_eq!(
+        &buf[..],
+        b"POST / HTTP/1.1\r\nContent-Length: 0\r\nhost: example.com\r\n\r\n"
+    );
+
+    m.write_content(b"abc");
+    let mut buf = Vec::new();
+    m.write_http(&mut buf).unwrap();
+    assert_eq!(
+        &buf[..],
+        b"POST / HTTP/1.1\r\nContent-Length: 3\r\nhost: example.com\r\n\r\nabc"
+    );
+}
+
+/// A message with trailers is written with chunked transfer coding,
+/// and any framing fields in the message are still not copied.
+#[test]
+fn trailers_to_http() {
+    const EXPECTED: &[u8] = b"HTTP/1.1 200 Reason\r\n\
+                              Transfer-Encoding: chunked\r\n\
+                              \r\n\
+                              1d\r\n\
+                              This content contains CRLF.\r\n\
+                              \r\n\
+                              0\r\n\
+                              trailer: text\r\n\
+                              \r\n";
+
+    let m = Message::read_bhttp(&mut Cursor::new(CHUNKED_KNOWN)).unwrap();
+    let mut buf = Vec::new();
+    m.write_http(&mut buf).unwrap();
+    assert_eq!(&buf[..], EXPECTED);
+
+    let mut m = Message::read_http(&mut Cursor::new(EXPECTED)).unwrap();
+    m.put_header("content-length", "1");
+    m.put_trailer("content-length", "1");
+    m.put_trailer("transfer-encoding", "chunked");
+    let mut buf = Vec::new();
+    m.write_http(&mut buf).unwrap();
+    assert_eq!(&buf[..], EXPECTED);
+
+    let mut m = Message::response(StatusCode::OK);
+    m.put_trailer("trailer", "text");
+    let mut buf = Vec::new();
+    m.write_http(&mut buf).unwrap();
+    assert_eq!(
+        &buf[..],
+        b"HTTP/1.1 200 Reason\r\nTransfer-Encoding: chunked\r\n\r\n0\r\ntrailer: text\r\n\r\n"
+    );
 }
