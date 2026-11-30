@@ -5,7 +5,7 @@ use std::{
     io::{Cursor, Error as IoError, ErrorKind, Result as IoResult},
     mem,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 use futures::{AsyncRead, AsyncWrite};
@@ -79,6 +79,11 @@ impl<D: AsyncWrite, C: Encrypt> ChunkWriter<D, C> {
         loop {
             match this.dst.as_mut().poll_write(cx, &this.buf[..]) {
                 Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(0)) => {
+                    // The underlying writer will not accept any more data.
+                    // Trying again would mean looping here forever.
+                    return Poll::Ready(Err(ErrorKind::WriteZero.into()));
+                }
                 Poll::Ready(Ok(len)) => {
                     if len < this.buf.len() {
                         // We've written something to the underlying writer,
@@ -158,10 +163,7 @@ impl<D: AsyncWrite, C: Encrypt> AsyncWrite for ChunkWriter<D, C> {
         }
 
         // We have buffered data, so dump it into the output directly.
-        let flushed = Self::flush(&mut this, cx);
-        if matches!(flushed, Poll::Pending | Poll::Ready(Err(_))) {
-            return flushed.map(|_| unreachable!());
-        }
+        ready!(Self::flush(&mut this, cx))?;
 
         // Now encipher a chunk.
         let len = min(input.len(), MAX_CHUNK_PLAINTEXT);
@@ -170,21 +172,13 @@ impl<D: AsyncWrite, C: Encrypt> AsyncWrite for ChunkWriter<D, C> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<IoResult<()>> {
         let mut this = self.project();
-        let flushed = Self::flush(&mut this, cx);
-        if matches!(flushed, Poll::Pending | Poll::Ready(Err(_))) {
-            flushed.map(|_| unreachable!())
-        } else {
-            this.dst.as_mut().poll_flush(cx)
-        }
+        ready!(Self::flush(&mut this, cx))?;
+        this.dst.as_mut().poll_flush(cx)
     }
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<IoResult<()>> {
         let mut this = self.project();
-        let flushed = Self::flush(&mut this, cx);
-        if matches!(flushed, Poll::Pending | Poll::Ready(Err(_))) {
-            return flushed;
-        }
-
+        ready!(Self::flush(&mut this, cx))?;
         if !*this.closed {
             *this.closed = true;
             if let Err(e) = Self::write_chunk(&mut this, cx, &[], true) {
@@ -867,7 +861,7 @@ mod test {
 
     use futures::{
         AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
-        io::{ReadHalf, WriteHalf},
+        io::{Cursor, ReadHalf, WriteHalf},
     };
     use log::trace;
     use pin_project::pin_project;
@@ -1497,5 +1491,31 @@ mod test {
         assert_eq!(request, b"");
         let res = server_request.response(Vec::<u8>::new());
         assert!(matches!(res, Err(Error::NotReady)));
+    }
+
+    /// Check that a writer that stops accepting data produces an error.
+    /// A `Cursor` over a fixed-size buffer returns `Ok(0)` once it is full.
+    #[test]
+    fn write_zero() {
+        init();
+        let server_config = make_config();
+        let server = Server::new(server_config).unwrap();
+        let encoded_config = server.config().encode().unwrap();
+        let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
+
+        // This has enough space for the header, but not for all of the first chunk.
+        let mut space = [0; 64];
+        let request_write = Cursor::new(&mut space[..]);
+        let mut client_request = client.encapsulate_stream(request_write).unwrap();
+        // The part of the chunk that doesn't fit is buffered, so this succeeds.
+        client_request.write_all(REQUEST).sync_resolve().unwrap();
+
+        // After that, nothing more can be written out.
+        let err = client_request.flush().sync_resolve().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WriteZero);
+        let err = client_request.write(REQUEST).sync_resolve().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WriteZero);
+        let err = client_request.close().sync_resolve().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WriteZero);
     }
 }
