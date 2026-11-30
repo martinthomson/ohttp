@@ -22,7 +22,7 @@ cd "$w"
 
 ln -s "$t/target" target
 ./pre-commit all
-patch -p1 < "$p"
+patch -p1 < "$p" || true
 
 printf "\n\nReported by oss-scanner as $n" > "$d/COMMIT_TEMPLATE"
 git -C "$w" config branch."$n".commit.template "$d/COMMIT_TEMPLATE"
