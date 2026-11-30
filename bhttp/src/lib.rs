@@ -193,6 +193,25 @@ impl std::fmt::Debug for Field {
 pub struct FieldSection(Vec<Field>);
 
 impl FieldSection {
+    /// A `Connection` field lists fields to be removed at an intermediary.
+    #[cfg(feature = "http")]
+    const CONNECTION: &[u8] = b"connection";
+
+    /// A `Proxy-Connection` field, like `Connection`.
+    #[cfg(feature = "http")]
+    const PROXY_CONNECTION: &[u8] = b"proxy-connection";
+
+    /// A list of fields that should be removed.
+    #[cfg(feature = "http")]
+    const CONNECTION_SPECIFIC: &[&[u8]] = &[
+        Self::CONNECTION,
+        b"keep-alive",
+        Self::PROXY_CONNECTION,
+        b"te",
+        b"transfer-encoding",
+        b"upgrade",
+    ];
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -259,17 +278,6 @@ impl FieldSection {
     /// field, everything it refers to, and a few extra fields.
     #[cfg(feature = "http")]
     fn strip_connection_headers(&mut self) {
-        const CONNECTION: &[u8] = b"connection";
-        const PROXY_CONNECTION: &[u8] = b"proxy-connection";
-        const SHOULD_REMOVE: &[&[u8]] = &[
-            CONNECTION,
-            PROXY_CONNECTION,
-            b"keep-alive",
-            b"te",
-            b"trailer",
-            b"transfer-encoding",
-            b"upgrade",
-        ];
         let mut listed = HashSet::new();
         let mut track = |n| {
             let mut name = Vec::from(trim_ows(n));
@@ -280,7 +288,7 @@ impl FieldSection {
         for f in self
             .0
             .iter()
-            .filter(|f| f.name() == CONNECTION || f.name == PROXY_CONNECTION)
+            .filter(|f| f.name() == Self::CONNECTION || f.name == Self::PROXY_CONNECTION)
         {
             let mut v = f.value();
             while let Some(i) = index_of(COMMA, v) {
@@ -290,8 +298,9 @@ impl FieldSection {
             track(v);
         }
 
-        self.0
-            .retain(|f| !SHOULD_REMOVE.contains(&f.name()) && !listed.contains(f.name()));
+        self.0.retain(|f| {
+            !Self::CONNECTION_SPECIFIC.contains(&f.name()) && !listed.contains(f.name())
+        });
     }
 
     #[cfg(feature = "http")]
@@ -403,6 +412,8 @@ impl FieldSection {
         Ok(())
     }
 
+    /// Write the fields of an HTTP/1.1 message, including all fields,
+    /// including those that might affect framing.
     #[cfg(feature = "http")]
     pub fn write_http(&self, w: &mut impl io::Write) -> Res<()> {
         for f in &self.0 {
@@ -412,13 +423,21 @@ impl FieldSection {
         Ok(())
     }
 
-    /// Write the fields of an HTTP/1.1 message, without any field that
-    /// determines the framing of the message.  `Message::write_http()`
-    /// generates framing from the content of the message; the fields
-    /// are set by whoever produced the message and could contradict that.
+    /// Write the fields of an HTTP/1.1 message, excluding any field that
+    /// determines the framing of the message or connection-specific fields
+    /// (`Connection`, `Proxy-Connection`, `Keep-Alive`, `TE` and `Upgrade`).
+    /// `Message::write_http()` writes out framing and these fields would
+    /// cause issues, especially when the messages from an untrusted source.
     #[cfg(feature = "http")]
-    fn write_http_unframed(&self, w: &mut impl io::Write) -> Res<()> {
-        for f in self.0.iter().filter(|f| !f.is_framing()) {
+    pub fn write_http_safe(&self, w: &mut impl io::Write) -> Res<()> {
+        let keep = |f: &&Field| {
+            !f.is_framing()
+                && !Self::CONNECTION_SPECIFIC
+                    .iter()
+                    .any(|n| f.name.eq_ignore_ascii_case(n))
+        };
+
+        for f in self.0.iter().filter(keep) {
             f.write_http(w)?;
         }
         w.write_all(b"\r\n")?;
@@ -971,7 +990,7 @@ impl Message {
     pub fn write_http(&self, w: &mut impl io::Write) -> Res<()> {
         for info in &self.informational {
             ControlData::Response(info.status()).write_http(w)?;
-            info.fields().write_http_unframed(w)?;
+            info.fields().write_http_safe(w)?;
         }
         self.header.control.write_http(w)?;
         let chunked = !self.trailer.is_empty();
@@ -982,7 +1001,7 @@ impl Message {
             // so that it remains delimited.
             write!(w, "Content-Length: {}\r\n", self.content.len())?;
         }
-        self.header.write_http_unframed(w)?;
+        self.header.write_http_safe(w)?;
 
         if chunked {
             if !self.content.is_empty() {
@@ -991,7 +1010,7 @@ impl Message {
                 w.write_all(b"\r\n")?;
             }
             w.write_all(b"0\r\n")?;
-            self.trailer.write_http_unframed(w)?;
+            self.trailer.write_http_safe(w)?;
         } else {
             w.write_all(&self.content)?;
         }
