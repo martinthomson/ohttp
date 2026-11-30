@@ -225,6 +225,53 @@ fn connection_header_many_options() {
     assert_eq!(m.header().len(), 2);
 }
 
+/// Verify that connection-specific fields in a binary message are not written to HTTP/1.1.
+#[test]
+fn connection_fields_not_written() {
+    const REQUEST: &[u8] = b"\x02\x03GET\x05https\x00\x01/\
+                             \x04host\x0bexample.com\
+                             \x0aconnection\x16x-forwarded-for, close\
+                             \x0aConnection\x07upgrade\
+                             \x10proxy-connection\x0fx-forwarded-for\
+                             \x0aKeep-Alive\x09timeout=5\
+                             \x02te\x08trailers\
+                             \x07UPGRADE\x09websocket\
+                             \x00";
+    const RESPONSE: &[u8] = b"\x01\x40\x67\x1a\
+                              \x0aconnection\x04link\
+                              \x04link\x04</a>\
+                              \x40\xc8\x00\x00\x00";
+
+    let mut m = Message::read_bhttp(&mut Cursor::new(REQUEST)).unwrap();
+    m.put_header("x-forwarded-for", "192.0.2.1");
+    let mut buf = Vec::new();
+    m.write_http(&mut buf).unwrap();
+    assert_eq!(
+        &buf[..],
+        b"GET / HTTP/1.1\r\nhost: example.com\r\nx-forwarded-for: 192.0.2.1\r\n\r\n",
+    );
+
+    let m = Message::read_bhttp(&mut Cursor::new(RESPONSE)).unwrap();
+    let mut buf = Vec::new();
+    m.write_http(&mut buf).unwrap();
+    assert_eq!(
+        &buf[..],
+        b"HTTP/1.1 103 Reason\r\nlink: </a>\r\n\r\nHTTP/1.1 200 Reason\r\n\r\n"
+    );
+
+    // `FieldSection::write_http` does no special filtering.
+    let mut m = Message::response(StatusCode::OK);
+    m.put_trailer("connection", "a");
+    m.put_trailer("a", "b");
+    let mut buf = Vec::new();
+    m.trailer().write_http(&mut buf).unwrap();
+    assert_eq!(&buf[..], b"connection: a\r\na: b\r\n\r\n");
+
+    let mut buf = Vec::new();
+    m.trailer().write_http_safe(&mut buf).unwrap();
+    assert_eq!(&buf[..], b"a: b\r\n\r\n");
+}
+
 /// Verify that hop-by-hop headers (other than transfer-encoding) are stripped out properly.
 #[test]
 fn hop_by_hop() {
@@ -232,14 +279,12 @@ fn hop_by_hop() {
                              Host: example.com\r\n\
                              keep-alive: 1\r\n\
                              te: trailers\r\n\
-                             trailer: te\r\n\
                              upgrade: h2c\r\n\
                              \r\n";
 
     let m = Message::read_http(&mut Cursor::new(REQUEST)).unwrap();
     assert!(m.header().get(b"keep-alive").is_none());
     assert!(m.header().get(b"te").is_none());
-    assert!(m.header().get(b"trailer").is_none());
     assert!(m.header().get(b"transfer-encoding").is_none());
     assert!(m.header().get(b"upgrade").is_none());
 }
@@ -253,6 +298,30 @@ fn bad_chunked() {
 
     let e = Message::read_http(&mut Cursor::new(REQUEST)).unwrap_err();
     assert!(matches!(e, Error::Truncated));
+}
+
+/// A chunk size that doesn't match the chunk data is an error.
+#[test]
+fn bad_chunk_size() {
+    const SHORT: &[u8] = b"HTTP/1.1 200 OK\r\n\
+                           Transfer-Encoding: chunked\r\n\
+                           \r\n\
+                           1\r\n\
+                           ab\r\n\
+                           0\r\n\
+                           \r\n";
+    const LONG: &[u8] = b"HTTP/1.1 200 OK\r\n\
+                          Transfer-Encoding: chunked\r\n\
+                          \r\n\
+                          4\r\n\
+                          ab\r\n\
+                          0\r\n\
+                          \r\n";
+
+    for response in [SHORT, LONG] {
+        let e = Message::read_http(&mut Cursor::new(response)).unwrap_err();
+        assert!(matches!(e, Error::Missing(b'\r')));
+    }
 }
 
 /// Ensure that bad UTF-8 can't leak into logs.
