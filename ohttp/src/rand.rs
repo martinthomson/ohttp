@@ -4,12 +4,21 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
-use ::rand::{Rng as _, rng};
+use ::rand::{Rng as _, rand_core::UnwrapErr, rngs::SysRng};
 
+/// Generate a randomized buffer.
+///
+/// This reads from the operating system on every call.  A generator that
+/// keeps its state in the process, like `rand::rng()`, is not reseeded after
+/// a fork or when a snapshot is restored, so copies of a process would
+/// produce identical response nonces.
+///
+/// # Panics
+///
+/// If the operating system cannot provide randomness.
 #[must_use]
 pub fn random(size: usize) -> Vec<u8> {
-    let mut rng = rng();
     let mut buf = vec![0; size];
-    rng.fill_bytes(&mut buf);
+    UnwrapErr(SysRng).fill_bytes(&mut buf);
     buf
 }
