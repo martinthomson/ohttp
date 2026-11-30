@@ -255,6 +255,30 @@ fn bad_chunked() {
     assert!(matches!(e, Error::Truncated));
 }
 
+/// A chunk size that doesn't match the chunk data is an error.
+#[test]
+fn bad_chunk_size() {
+    const SHORT: &[u8] = b"HTTP/1.1 200 OK\r\n\
+                           Transfer-Encoding: chunked\r\n\
+                           \r\n\
+                           1\r\n\
+                           ab\r\n\
+                           0\r\n\
+                           \r\n";
+    const LONG: &[u8] = b"HTTP/1.1 200 OK\r\n\
+                          Transfer-Encoding: chunked\r\n\
+                          \r\n\
+                          4\r\n\
+                          ab\r\n\
+                          0\r\n\
+                          \r\n";
+
+    for response in [SHORT, LONG] {
+        let e = Message::read_http(&mut Cursor::new(response)).unwrap_err();
+        assert!(matches!(e, Error::Missing(b'\r')));
+    }
+}
+
 /// Ensure that bad UTF-8 can't leak into logs.
 #[test]
 fn bad_utf8_error_omits_content() {

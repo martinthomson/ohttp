@@ -21,7 +21,7 @@ pub mod stream;
 pub use err::Error;
 use err::Res;
 #[cfg(feature = "http")]
-use parse::{COLON, SEMICOLON, SLASH, SP, downcase, is_ows, read_line, split_at};
+use parse::{COLON, CR, SEMICOLON, SLASH, SP, downcase, is_ows, read_line, split_at};
 use parse::{COMMA, index_of, trim_ows};
 use rw::{read_varint, read_vec, write_len, write_varint, write_vec};
 
@@ -899,7 +899,9 @@ impl Message {
             }
             let mut buf = vec![0; count];
             r.borrow_mut().read_exact(&mut buf)?;
-            assert_eq!(read_line(r)?, [] as [u8; 0]);
+            if !read_line(r)?.is_empty() {
+                return Err(Error::Missing(CR));
+            }
             content.append(&mut buf);
         }
     }
