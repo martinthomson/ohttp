@@ -1,6 +1,8 @@
 #![deny(warnings, clippy::pedantic)]
 #![allow(clippy::missing_errors_doc)] // Too lazy to document these.
 
+#[cfg(feature = "http")]
+use std::collections::HashSet;
 use std::{
     borrow::BorrowMut,
     io,
@@ -249,13 +251,11 @@ impl FieldSection {
             b"transfer-encoding",
             b"upgrade",
         ];
-        let mut listed = Vec::new();
+        let mut listed = HashSet::new();
         let mut track = |n| {
             let mut name = Vec::from(trim_ows(n));
             downcase(&mut name);
-            if !listed.contains(&name) {
-                listed.push(name);
-            }
+            listed.insert(name);
         };
 
         for f in self
@@ -271,9 +271,8 @@ impl FieldSection {
             track(v);
         }
 
-        self.0.retain(|f| {
-            !SHOULD_REMOVE.contains(&f.name()) && listed.iter().all(|x| &x[..] != f.name())
-        });
+        self.0
+            .retain(|f| !SHOULD_REMOVE.contains(&f.name()) && !listed.contains(f.name()));
     }
 
     #[cfg(feature = "http")]
