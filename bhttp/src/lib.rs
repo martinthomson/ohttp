@@ -119,13 +119,19 @@ impl TryFrom<u64> for Mode {
 
 /// A single HTTP field.
 pub struct Field {
+    /// The name of a field. Never empty.
     name: Vec<u8>,
     value: Vec<u8>,
 }
 
 impl Field {
+    /// Create a new field.
+    ///
+    /// # Panics
+    /// When `name` is empty.
     #[must_use]
     pub fn new(name: Vec<u8>, value: Vec<u8>) -> Self {
+        assert!(!name.is_empty(), "field name is empty");
         Self { name, value }
     }
 
@@ -217,6 +223,10 @@ impl FieldSection {
         })
     }
 
+    /// Add a field.
+    ///
+    /// # Panics
+    /// When `name` is empty.
     pub fn put(&mut self, name: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) {
         self.0.push(Field::new(name.into(), value.into()));
     }
@@ -293,6 +303,9 @@ impl FieldSection {
             e
         } else if let Some((n, v)) = split_at(COLON, line) {
             let mut name = Vec::from(trim_ows(&n));
+            if name.is_empty() {
+                return Err(Error::EmptyFieldName);
+            }
             downcase(&mut name);
             let value = Vec::from(trim_ows(&v));
             Field::new(name, value)
@@ -817,11 +830,17 @@ impl Message {
     }
 
     /// Set a header field value.
+    ///
+    /// # Panics
+    /// When `name` is empty.
     pub fn put_header(&mut self, name: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) {
         self.header.put(name, value);
     }
 
     /// Set a trailer field value.
+    ///
+    /// # Panics
+    /// When `name` is empty.
     pub fn put_trailer(&mut self, name: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) {
         self.trailer.put(name, value);
     }

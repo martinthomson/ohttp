@@ -3,7 +3,7 @@
 
 use std::{io::Cursor, mem::drop};
 
-use bhttp::{Error, Message, Mode, StatusCode};
+use bhttp::{Error, Field, Message, Mode, StatusCode};
 
 const CHUNKED_HTTP: &[u8] = b"HTTP/1.1 200 OK\r\n\
                               Transfer-Encoding: camel, chunked\r\n\
@@ -269,6 +269,38 @@ fn oversized_max() {
     const REQUEST: &[u8] = &[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
     let e = Message::read_bhttp(&mut Cursor::new(REQUEST)).unwrap_err();
     assert!(matches!(e, Error::Truncated));
+}
+
+/// A field line with an empty name is not read from HTTP/1.1.
+#[test]
+fn empty_field_name_read() {
+    const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n\
+                              : value\r\n\
+                              \r\n";
+
+    let e = Message::read_http(&mut Cursor::new(RESPONSE)).unwrap_err();
+    assert!(matches!(e, Error::EmptyFieldName));
+}
+
+/// An empty field name would end a field section early, so it can't be added.
+#[test]
+#[should_panic(expected = "field name is empty")]
+fn empty_field_name_header() {
+    let mut m = Message::read_http(&mut Cursor::new(REQUEST)).unwrap();
+    m.put_header("", "value");
+}
+
+#[test]
+#[should_panic(expected = "field name is empty")]
+fn empty_field_name_trailer() {
+    let mut m = Message::read_http(&mut Cursor::new(REQUEST)).unwrap();
+    m.put_trailer("", "value");
+}
+
+#[test]
+#[should_panic(expected = "field name is empty")]
+fn empty_field_name_new() {
+    _ = Field::new(Vec::new(), b"value".to_vec());
 }
 
 /// Framing fields in a message are not copied to HTTP/1.1,
