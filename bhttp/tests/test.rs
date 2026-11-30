@@ -205,6 +205,26 @@ fn connection_header() {
     assert!(m.header().get(b"px").is_none());
 }
 
+/// Verify that a long list of connection options is handled, without
+/// taking time that is quadratic in the number of options.
+#[test]
+fn connection_header_many_options() {
+    const COUNT: usize = 100_000;
+    let mut request = Vec::from(&b"POST test.example HTTP/1.1\r\nConnection: "[..]);
+    for i in 0..COUNT {
+        request.extend_from_slice(format!("o{i}, ").as_bytes());
+    }
+    request.extend_from_slice(b"Last, o0\r\n");
+    request.extend_from_slice(b"Host: example.com\r\nlast: test\r\nkept: test2\r\n\r\n");
+
+    let m = Message::read_http(&mut Cursor::new(request)).unwrap();
+    assert!(m.header().get(b"connection").is_none());
+    assert!(m.header().get(b"last").is_none());
+    assert_eq!(m.header().get(b"host"), Some(&b"example.com"[..]));
+    assert_eq!(m.header().get(b"kept"), Some(&b"test2"[..]));
+    assert_eq!(m.header().len(), 2);
+}
+
 /// Verify that hop-by-hop headers (other than transfer-encoding) are stripped out properly.
 #[test]
 fn hop_by_hop() {
