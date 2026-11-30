@@ -425,7 +425,7 @@ impl FieldSection {
 
     /// Write the fields of an HTTP/1.1 message, excluding any field that
     /// determines the framing of the message or connection-specific fields
-    /// (`Connection`, `Proxy-Connection`, `Keep-Alive`, `TE` and `Upgrade`).  
+    /// (`Connection`, `Proxy-Connection`, `Keep-Alive`, `TE` and `Upgrade`).
     /// `Message::write_http()` writes out framing and these fields would
     /// cause issues, especially when the messages from an untrusted source.
     #[cfg(feature = "http")]
