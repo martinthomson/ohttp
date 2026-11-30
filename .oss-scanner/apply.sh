@@ -6,13 +6,15 @@ set -e
 
 d="${1%/}"
 i="${2:-1}"
-p="${d}/patches/${i}.patch"
-[[ -f "$p" ]] || ! echo "No patch found in \$1/patches"
+p="$(realpath "${d}/patches/${i}.patch")"
+[[ -f "$p" ]] || ! echo "No patch found in $p"
 n="${d##*/}"
 [[ "$(ls "${d}/patches" | wc -l)" == 1 ]] || n="${n}-${i}"
 
-cd "$(git rev-parse --git-dir)"
-git switch main
+[[ "$(git rev-parse main)" == "$(git rev-parse @)" ]] || ! echo "Not on main"
+
+cd "$(git rev-parse --show-toplevel)"
 git pull
-git switch -c "$n" main
+git worktree add -b "$n" "$n" main
+cd "$n"
 patch -p1 < "$p"
