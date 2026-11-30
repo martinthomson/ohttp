@@ -11,7 +11,7 @@ p="${d}/patches/${i}.patch"
 n="${d##*/}"
 [[ "$(ls "${d}/patches" | wc -l)" == 1 ]] || n="${n}-${i}"
 t="$(git rev-parse --show-toplevel)"
-w="$t/.oss-scanner/$n"
+w="$d/worktree"
 
 [[ "$(git rev-parse main)" == "$(git rev-parse @)" ]] || ! echo "Not on main"
 
@@ -24,7 +24,7 @@ ln -s "$t/target" target
 ./pre-commit all
 patch -p1 < "$p"
 
-printf "\n\nReported by oss-scanner as $n" > "$w/.git/OSS_SCANNER"
-git -C "$w" config commit.template ".git/OSS_SCANNER"
+printf "\n\nReported by oss-scanner as $n" > "$d/COMMIT_TEMPLATE"
+git -C "$w" config commit.template "$d/COMMIT_TEMPLATE"
 
 hash code && code "$w" -g "$d/REPORT.md"
