@@ -185,10 +185,8 @@ impl Server {
     }
 
     fn decode_request_header(&self, r: &mut Cursor<&[u8]>, label: &[u8]) -> Res<(HpkeR, Vec<u8>)> {
-        let hpke_config = self.config.decode_hpke_config(r)?;
-        let sym = SymmetricSuite::new(hpke_config.kdf(), hpke_config.aead());
-        let config = self.config.select(sym)?;
-        let info = build_info(label, self.config.key_id, hpke_config)?;
+        let config = self.config.decode_hpke_config(r)?;
+        let info = build_info(label, self.config.key_id, config)?;
 
         let mut enc = vec![0; config.kem().n_enc()];
         r.read_exact(&mut enc)?;
@@ -492,6 +490,16 @@ mod test {
         }
     }
 
+    /// Make a server and a client for that server, where the client uses
+    /// a symmetric suite that the server is not configured to accept.
+    pub fn make_mismatched() -> (Server, ClientRequest) {
+        let server_config = KeyConfig::new(KEY_ID, KEM, vec![SYMMETRIC[1]]).unwrap();
+        let mut client_config = server_config.clone();
+        client_config.symmetric = vec![SYMMETRIC[0]];
+        let client = ClientRequest::from_config(&mut client_config).unwrap();
+        (Server::new(server_config).unwrap(), client)
+    }
+
     #[test]
     fn request_response() {
         init();
@@ -695,6 +703,19 @@ mod test {
     fn request_truncated_ct() {
         // header and enc is 39, aead needs at least 16 more
         request_truncated(42);
+    }
+
+    /// A request that uses a symmetric suite that is not in the server
+    /// configuration is rejected.
+    #[test]
+    fn request_mismatched_suite() {
+        init();
+
+        let (server, client) = make_mismatched();
+        let (enc_request, _) = client.encapsulate(REQUEST).unwrap();
+
+        let res = server.decapsulate(&enc_request);
+        assert!(matches!(res, Err(Error::Unsupported)));
     }
 
     fn response_truncated(cut: usize) {
