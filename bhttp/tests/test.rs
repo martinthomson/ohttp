@@ -279,6 +279,17 @@ fn bad_chunk_size() {
     }
 }
 
+/// Ensure that bad UTF-8 can't leak into logs.
+#[test]
+fn bad_utf8_error_omits_content() {
+    const REQUEST: &[u8] = b"GET https://test.example/?q=\xf6&secret HTTP/1.1\r\n\r\n";
+
+    let e = Message::read_http(&mut Cursor::new(REQUEST)).unwrap_err();
+    assert!(matches!(e, Error::CharacterEncoding(_)));
+    let debug = format!("{e:?}");
+    assert!(!debug.contains("secret") && !debug.contains("115, 101, 99"));
+}
+
 /// If a length field overruns the buffer, stop.
 #[test]
 fn oversized() {
