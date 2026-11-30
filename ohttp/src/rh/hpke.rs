@@ -1,4 +1,4 @@
-use std::ops::Deref;
+use std::{ops::Deref, sync::Arc};
 
 use ::hpke as rust_hpke;
 use ::hpke::inout::InOutBuf;
@@ -78,10 +78,12 @@ macro_rules! hpke_kems {
             $( $variant(<$kem as KemTrait>::PublicKey), )*
         }
 
-        #[allow(clippy::large_enum_variant)]
+        /// The keys are zeroized on drop, but moving or cloning one leaves a copy
+        /// behind.  The `Arc` ensures that moving or cloning a `PrivateKey` doesn't
+        /// touch the key, which is dropped with the last `PrivateKey` that uses it.
         #[derive(Clone)]
         pub enum PrivateKey {
-            $( $variant(<$kem as KemTrait>::PrivateKey), )*
+            $( $variant(Arc<<$kem as KemTrait>::PrivateKey>), )*
         }
 
         impl crate::KeyData for PublicKey {
@@ -123,7 +125,7 @@ macro_rules! hpke_kems {
                 $(
                     $kem_id => {
                         let (sk, pk) = <$kem>::gen_keypair();
-                        (PrivateKey::$variant(sk), PublicKey::$variant(pk))
+                        (PrivateKey::$variant(Arc::new(sk)), PublicKey::$variant(pk))
                     }
                 )*
             };
@@ -137,7 +139,7 @@ macro_rules! hpke_kems {
                 $(
                     $kem_id => {
                         let (sk, pk) = <$kem>::derive_keypair(ikm);
-                        (PrivateKey::$variant(sk), PublicKey::$variant(pk))
+                        (PrivateKey::$variant(Arc::new(sk)), PublicKey::$variant(pk))
                     }
                 )*
             };
@@ -417,7 +419,7 @@ impl Deref for HpkeR {
 
 #[cfg(test)]
 mod test {
-    use super::{Config, HpkeR, HpkeS, generate_key_pair};
+    use super::{Config, HpkeR, HpkeS, PrivateKey, generate_key_pair};
     use crate::{
         crypto::{Decrypt, Encrypt},
         hpke::{Aead, Kem},
@@ -436,6 +438,12 @@ mod test {
         let (sk_r, pk_r) = generate_key_pair(cfg.kem()).unwrap();
         let hpke_s = HpkeS::new(cfg, &pk_r, INFO).unwrap();
         let _hpke_r = HpkeR::new(cfg, &pk_r, &sk_r, &hpke_s.enc().unwrap(), INFO).unwrap();
+    }
+
+    /// A `PrivateKey` only points to the key, so moving one doesn't copy the key.
+    #[test]
+    fn private_key_not_inline() {
+        assert!(std::mem::size_of::<PrivateKey>() <= 2 * std::mem::size_of::<usize>());
     }
 
     #[allow(clippy::similar_names)] // for sk_x and pk_x
