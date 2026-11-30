@@ -880,7 +880,7 @@ mod test {
         ClientRequest, Error, Hex, KeyConfig, Server, SymmetricSuite,
         hpke::{Aead, Kdf, Kem},
         stream::MAX_CHUNK_PLAINTEXT,
-        test::{KEY_ID, REQUEST, RESPONSE, init, make_config},
+        test::{KEY_ID, REQUEST, RESPONSE, init, make_config, make_mismatched},
     };
 
     #[test]
@@ -1471,5 +1471,31 @@ mod test {
         }
         assert!(interrupted);
         assert_eq!(received, RESPONSE);
+    }
+
+    /// A request that uses a symmetric suite that is not in the server
+    /// configuration is rejected, just as it is for a non-streamed request.
+    #[test]
+    fn request_mismatched_suite() {
+        init();
+
+        let (server, client) = make_mismatched();
+        let (mut request_read, request_write) = Pipe::new();
+        let mut client_request = client.encapsulate_stream(request_write).unwrap();
+        client_request.write_all(REQUEST).sync_resolve().unwrap();
+        client_request.close().sync_resolve().unwrap();
+        let enc_request = request_read.sync_read_to_end();
+
+        let mut server_request = server.decapsulate_stream(&enc_request[..]);
+        let mut request = Vec::new();
+        let err = server_request
+            .read_to_end(&mut request)
+            .sync_resolve()
+            .unwrap_err();
+        let err = err.get_ref().and_then(|e| e.downcast_ref::<Error>());
+        assert!(matches!(err, Some(Error::Unsupported)));
+        assert_eq!(request, b"");
+        let res = server_request.response(Vec::<u8>::new());
+        assert!(matches!(res, Err(Error::NotReady)));
     }
 }
