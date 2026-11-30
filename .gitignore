@@ -1,6 +1,6 @@
-/target/
-/Cargo.lock
-*~
 *.swp
+*~
 /.vscode/
+/Cargo.lock
 /mutants.out*/
+target/
