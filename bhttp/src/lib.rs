@@ -47,6 +47,13 @@ impl StatusCode {
     pub fn code(self) -> u16 {
         self.0
     }
+
+    /// HTTP 204 and 304 status codes mean no response body.
+    #[must_use]
+    #[cfg(feature = "http")]
+    fn has_no_body(self) -> bool {
+        self.0 == 204 || self.0 == 304
+    }
 }
 
 impl TryFrom<u64> for StatusCode {
@@ -924,31 +931,30 @@ impl Message {
 
         let mut hfields = FieldSection::read_http(r)?;
 
-        let (content, trailer) =
-            if matches!(control.status().map(StatusCode::code), Some(204 | 304)) {
-                // 204 and 304 have no body, no matter what Content-Length says.
-                // Unfortunately, we can't do the same for responses to HEAD.
-                (Vec::new(), FieldSection::default())
-            } else if hfields.is_chunked() {
-                let content = Self::read_chunked(r)?;
-                let trailer = FieldSection::read_http(r)?;
-                (content, trailer)
-            } else {
-                let mut content = Vec::new();
-                if let Some(cl) = hfields.get(CONTENT_LENGTH) {
-                    let cl_str = String::from_utf8(Vec::from(cl))?;
-                    let cl_int = cl_str.parse::<usize>()?;
-                    if cl_int > 0 {
-                        content.resize(cl_int, 0);
-                        r.borrow_mut().read_exact(&mut content)?;
-                    }
-                } else {
-                    // Note that for a request, the spec states that the content is
-                    // empty, but this just reads all input like for a response.
-                    r.borrow_mut().read_to_end(&mut content)?;
+        let (content, trailer) = if control.status().is_some_and(StatusCode::has_no_body) {
+            // 204 and 304 have no body, no matter what Content-Length says.
+            // Unfortunately, we can't do the same for responses to HEAD.
+            (Vec::new(), FieldSection::default())
+        } else if hfields.is_chunked() {
+            let content = Self::read_chunked(r)?;
+            let trailer = FieldSection::read_http(r)?;
+            (content, trailer)
+        } else {
+            let mut content = Vec::new();
+            if let Some(cl) = hfields.get(CONTENT_LENGTH) {
+                let cl_str = String::from_utf8(Vec::from(cl))?;
+                let cl_int = cl_str.parse::<usize>()?;
+                if cl_int > 0 {
+                    content.resize(cl_int, 0);
+                    r.borrow_mut().read_exact(&mut content)?;
                 }
-                (content, FieldSection::default())
-            };
+            } else {
+                // Note that for a request, the spec states that the content is
+                // empty, but this just reads all input like for a response.
+                r.borrow_mut().read_to_end(&mut content)?;
+            }
+            (content, FieldSection::default())
+        };
 
         hfields.strip_connection_headers();
         Ok(Self {
@@ -974,13 +980,16 @@ impl Message {
         self.header.control.write_http(w)?;
         let chunked = !self.trailer.is_empty();
         if chunked {
-            w.write_all(b"Transfer-Encoding: chunked\r\n")?;
-        } else if !self.content.is_empty() || self.header.iter().any(Field::is_framing) {
-            // An empty message that had a framing field still gets a length,
-            // so that it remains delimited.
-            write!(w, "Content-Length: {}\r\n", self.content.len())?;
+            w.write_all(b"transfer-encoding: chunked\r\n")?;
+        } else if !self.content.is_empty() {
+            write!(w, "content-length: {}\r\n", self.content.len())?;
         }
         self.header.write_http_unframed(w)?;
+        if let ControlData::Response(status) = self.header.control
+            && status.has_no_body()
+        {
+            return Ok(());
+        }
 
         if chunked {
             if !self.content.is_empty() {

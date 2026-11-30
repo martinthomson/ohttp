@@ -266,6 +266,41 @@ fn bad_utf8_error_omits_content() {
     assert!(!debug.contains("secret") && !debug.contains("115, 101, 99"));
 }
 
+/// A 204 or 304 response ends with its header section in HTTP/1.1,
+/// so content and trailers are not written out.
+#[test]
+fn no_content_status_to_http() {
+    for status in [204_u16, 304] {
+        let control = format!("HTTP/1.1 {status} Reason\r\n");
+        let mut m = Message::response(StatusCode::try_from(status).unwrap());
+        m.write_content("a");
+        let mut buf = Vec::new();
+        m.write_http(&mut buf).unwrap();
+        assert_eq!(
+            buf,
+            format!("{control}content-length: 1\r\n\r\n").as_bytes(),
+        );
+
+        m.put_trailer("t", "value");
+        let mut buf = Vec::new();
+        m.write_http(&mut buf).unwrap();
+        assert_eq!(
+            buf,
+            format!("{control}transfer-encoding: chunked\r\n\r\n").as_bytes(),
+        );
+    }
+
+    // A 200 status includes the body.
+    let mut m = Message::response(StatusCode::OK);
+    m.write_content("a");
+    let mut buf = Vec::new();
+    m.write_http(&mut buf).unwrap();
+    assert_eq!(
+        &buf[..],
+        b"HTTP/1.1 200 Reason\r\ncontent-length: 1\r\n\r\na"
+    );
+}
+
 /// If a length field overruns the buffer, stop.
 #[test]
 fn oversized() {
@@ -331,17 +366,14 @@ fn framing_fields_not_copied() {
     m.put_header("Transfer-Encoding", "chunked");
     let mut buf = Vec::new();
     m.write_http(&mut buf).unwrap();
-    assert_eq!(
-        &buf[..],
-        b"POST / HTTP/1.1\r\nContent-Length: 0\r\nhost: example.com\r\n\r\n"
-    );
+    assert_eq!(&buf[..], b"POST / HTTP/1.1\r\nhost: example.com\r\n\r\n");
 
     m.write_content(b"abc");
     let mut buf = Vec::new();
     m.write_http(&mut buf).unwrap();
     assert_eq!(
         &buf[..],
-        b"POST / HTTP/1.1\r\nContent-Length: 3\r\nhost: example.com\r\n\r\nabc"
+        b"POST / HTTP/1.1\r\ncontent-length: 3\r\nhost: example.com\r\n\r\nabc"
     );
 }
 
@@ -350,7 +382,7 @@ fn framing_fields_not_copied() {
 #[test]
 fn trailers_to_http() {
     const EXPECTED: &[u8] = b"HTTP/1.1 200 Reason\r\n\
-                              Transfer-Encoding: chunked\r\n\
+                              transfer-encoding: chunked\r\n\
                               \r\n\
                               1d\r\n\
                               This content contains CRLF.\r\n\
@@ -378,6 +410,6 @@ fn trailers_to_http() {
     m.write_http(&mut buf).unwrap();
     assert_eq!(
         &buf[..],
-        b"HTTP/1.1 200 Reason\r\nTransfer-Encoding: chunked\r\n\r\n0\r\ntrailer: text\r\n\r\n"
+        b"HTTP/1.1 200 Reason\r\ntransfer-encoding: chunked\r\n\r\n0\r\ntrailer: text\r\n\r\n"
     );
 }
