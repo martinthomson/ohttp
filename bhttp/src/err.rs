@@ -3,7 +3,7 @@ pub enum Error {
     #[error("a request used the CONNECT method")]
     ConnectUnsupported,
     #[error("a field contained invalid Unicode: {0}")]
-    CharacterEncoding(#[from] std::string::FromUtf8Error),
+    CharacterEncoding(#[from] std::str::Utf8Error),
     #[error("a field had an empty name")]
     EmptyFieldName,
     #[error("read a response when expecting a request")]
@@ -39,6 +39,15 @@ pub enum Error {
     #[error("a URL could not be parsed into components: {0}")]
     #[cfg(feature = "http")]
     UrlParse(#[from] url::ParseError),
+}
+
+// `FromUtf8Error` retains the bytes that caused the error.
+// If that is logged, that might mean sensitive data in logs.
+// The inner UTF-8 error doesn't carry that risk, so use that instead.
+impl From<std::string::FromUtf8Error> for Error {
+    fn from(e: std::string::FromUtf8Error) -> Self {
+        Self::from(e.utf8_error())
+    }
 }
 
 pub type Res<T> = Result<T, Error>;
