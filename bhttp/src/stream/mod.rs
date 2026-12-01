@@ -15,10 +15,13 @@ use crate::{
     COOKIE, ControlData, Error, Field, FieldSection, Header, InformationalResponse, Message, Mode,
     err::Res,
     parse::{COLON, is_valid_name, is_valid_value},
-    stream::{int::read_varint, vec::read_vec},
+    stream::{int::read_varint, replay::Replay, vec::read_vec},
 };
 mod int;
+mod replay;
 mod vec;
+
+pub use replay::DEFAULT_REPLAY_LIMIT;
 
 trait AsyncReadControlData: Sized {
     async fn async_read<S: AsyncRead + Unpin>(request: bool, src: S) -> Res<Self>;
@@ -157,25 +160,60 @@ enum AsyncMessageState {
     Trailer,
     // All done.
     Done,
+    // An attempt to read was abandoned after reading more than could be retained,
+    // so the message cannot be read any further.
+    Failed,
 }
 
 pub struct AsyncMessage<S> {
     // Whether this is a request and which mode.
     mode: Option<Mode>,
     state: AsyncMessageState,
-    src: S,
+    // Control data and field sections are read through `Replay`,
+    // so that an incomplete read does not lose any of the message.
+    // The body tracks its own progress in `BodyState`,
+    // so retention is turned off while reading it.
+    src: Replay<S>,
 }
 
 unsafe impl<S: Send> Send for AsyncMessage<S> {}
 
+impl<S> AsyncMessage<S> {
+    /// Set the most that is retained while reading control data or a field section.
+    /// The default is [`DEFAULT_REPLAY_LIMIT`].
+    ///
+    /// A message can only be read if the future that reads an item is
+    /// polled to completion, unless the item is smaller than this limit.
+    /// An item that is larger than this limit can still be read in one attempt.
+    /// But if that attempt is abandoned, the next attempt fails with
+    /// [`Error::LimitExceeded`] and the message cannot be read any further.
+    ///
+    /// This limit does not apply to content, which is not retained.
+    pub fn set_replay_limit(&mut self, limit: usize) {
+        self.src.limit(limit);
+    }
+}
+
 impl<S: AsyncRead + Unpin> AsyncMessage<S> {
+    /// Start reading an item over, in case a previous attempt did not finish.
+    /// If that is not possible, the message cannot be read any further.
+    fn rewind(&mut self) -> Res<()> {
+        self.src
+            .rewind()
+            .inspect_err(|_| self.state = AsyncMessageState::Failed)
+    }
+
     async fn next_info(&mut self) -> Res<Option<InformationalResponse>> {
+        // A previous attempt to read might not have finished.
+        // `self.state` only tracks complete items, so start over on this one.
+        self.rewind()?;
         let request = if matches!(self.state, AsyncMessageState::Init) {
             // Read control data ...
             let t = read_varint(&mut self.src).await?.ok_or(Error::Truncated)?;
             let request = t == 0 || t == 2;
             self.mode = Some(Mode::try_from(t)?);
             self.state = AsyncMessageState::Informational(request);
+            self.src.commit();
             request
         } else {
             // ... or recover it.
@@ -189,9 +227,11 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
         if let Some(status) = control.informational() {
             let mode = self.mode.unwrap();
             let fields = FieldSection::async_read(mode, &mut self.src, true).await?;
+            self.src.commit();
             Ok(Some(InformationalResponse::new(status, fields)))
         } else {
             self.state = AsyncMessageState::Header(control);
+            self.src.commit();
             Ok(None)
         }
     }
@@ -209,6 +249,10 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
     /// call `header()` to get the message header.
     pub fn informational(&mut self) -> impl Stream<Item = Res<InformationalResponse>> + '_ {
         unfold(self, |this| async move {
+            if matches!(this.state, AsyncMessageState::Failed) {
+                // The error that caused the failure was already produced.
+                return None;
+            }
             this.next_info().await.transpose().map(|info| (info, this))
         })
     }
@@ -230,7 +274,10 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
 
         if matches!(self.state, AsyncMessageState::Header(_)) {
             let mode = self.mode.unwrap();
+            self.rewind()?;
             let hfields = FieldSection::async_read(mode, &mut self.src, true).await?;
+            // Content is not retained.
+            self.src.retain(false);
 
             let AsyncMessageState::Header(control) = mem::replace(
                 &mut self.state,
@@ -250,6 +297,7 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
 
     fn body_done(&mut self) {
         self.state = AsyncMessageState::Trailer;
+        self.src.retain(true);
     }
 
     /// Read the length of a body chunk.
@@ -259,7 +307,7 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
     /// resulted in a conclusive outcome.
     fn read_body_len(
         cx: &mut Context<'_>,
-        src: &mut S,
+        src: &mut Replay<S>,
         first: bool,
         read: &mut usize,
         buf: &mut [u8; 8],
@@ -387,8 +435,10 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
     /// Never.
     pub async fn trailer(&mut self) -> Res<FieldSection> {
         if matches!(self.state, AsyncMessageState::Trailer) {
+            self.rewind()?;
             let trailer =
                 FieldSection::async_read(self.mode.unwrap(), &mut self.src, false).await?;
+            self.src.commit();
             self.state = AsyncMessageState::Done;
             Ok(trailer)
         } else {
@@ -407,7 +457,7 @@ impl AsyncReadMessage for Message {
         AsyncMessage {
             mode: None,
             state: AsyncMessageState::Init,
-            src,
+            src: Replay::new(src),
         }
     }
 }
