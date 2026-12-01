@@ -110,6 +110,15 @@ impl Aead {
         nonce
     }
 
+    fn seal_message(&mut self, aad: &[u8], pt: &[u8]) -> Res<Vec<u8>> {
+        assert_eq!(self.mode, Mode::Encrypt);
+        // A copy for the nonce generator to write into.  But we don't use the value.
+        let nonce = self.nonce(self.seq);
+        self.seq = next_sequence(self.seq)?;
+        let ct = self.engine.encrypt(&nonce, Payload { msg: pt, aad })?;
+        Ok(ct)
+    }
+
     pub fn open_seq(&mut self, aad: &[u8], seq: SequenceNumber, ct: &[u8]) -> Res<Vec<u8>> {
         assert_eq!(self.mode, Mode::Decrypt);
         let nonce = self.nonce(seq);
@@ -134,12 +143,7 @@ impl Decrypt for Aead {
 
 impl Encrypt for Aead {
     fn seal(&mut self, aad: &[u8], pt: &[u8]) -> Res<Vec<u8>> {
-        assert_eq!(self.mode, Mode::Encrypt);
-        // A copy for the nonce generator to write into.  But we don't use the value.
-        let nonce = self.nonce(self.seq);
-        self.seq = next_sequence(self.seq)?;
-        let ct = self.engine.encrypt(&nonce, Payload { msg: pt, aad })?;
-        Ok(ct)
+        self.seal_message(aad, pt)
     }
 
     fn alg(&self) -> AeadId {

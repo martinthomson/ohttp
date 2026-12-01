@@ -153,35 +153,7 @@ impl Aead {
         Ok(pt)
     }
 
-    pub fn open_seq(&mut self, aad: &[u8], seq: SequenceNumber, ct: &[u8]) -> Res<Vec<u8>> {
-        assert_eq!(self.mode, Mode::Decrypt);
-        let mut nonce = self.nonce_base;
-        for (i, n) in nonce.iter_mut().rev().take(COUNTER_LEN).enumerate() {
-            *n ^= u8::try_from((seq >> (8 * i)) & 0xff).unwrap();
-        }
-
-        Self::do_open(&self.ctx, aad, ct, &mut nonce, CKG_NO_GENERATE)
-    }
-}
-
-impl Decrypt for Aead {
-    fn open(&mut self, aad: &[u8], ct: &[u8]) -> Res<Vec<u8>> {
-        assert_eq!(self.mode, Mode::Decrypt);
-        // Note: NSS doesn't do any nonce generation for decryption, which is CRAZY.
-        // As in HPKE, only a successful open uses up a sequence number.
-        let next = next_sequence(self.decrypt_counter)?;
-        let pt = self.open_seq(aad, self.decrypt_counter, ct)?;
-        self.decrypt_counter = next;
-        Ok(pt)
-    }
-
-    fn alg(&self) -> AeadId {
-        self.algorithm
-    }
-}
-
-impl Encrypt for Aead {
-    fn seal(&mut self, aad: &[u8], pt: &[u8]) -> Res<Vec<u8>> {
+    fn seal_message(&mut self, aad: &[u8], pt: &[u8]) -> Res<Vec<u8>> {
         assert_eq!(self.mode, Mode::Encrypt);
         // A copy for the nonce generator to write into.  But we don't use the value.
         let mut nonce = self.nonce_base;
@@ -221,6 +193,38 @@ impl Encrypt for Aead {
         ct.truncate(pt.len());
         ct.extend_from_slice(&tag);
         Ok(ct)
+    }
+
+    pub fn open_seq(&mut self, aad: &[u8], seq: SequenceNumber, ct: &[u8]) -> Res<Vec<u8>> {
+        assert_eq!(self.mode, Mode::Decrypt);
+        let mut nonce = self.nonce_base;
+        for (i, n) in nonce.iter_mut().rev().take(COUNTER_LEN).enumerate() {
+            *n ^= u8::try_from((seq >> (8 * i)) & 0xff).unwrap();
+        }
+
+        Self::do_open(&self.ctx, aad, ct, &mut nonce, CKG_NO_GENERATE)
+    }
+}
+
+impl Decrypt for Aead {
+    fn open(&mut self, aad: &[u8], ct: &[u8]) -> Res<Vec<u8>> {
+        assert_eq!(self.mode, Mode::Decrypt);
+        // Note: NSS doesn't do any nonce generation for decryption, which is CRAZY.
+        // As in HPKE, only a successful open uses up a sequence number.
+        let next = next_sequence(self.decrypt_counter)?;
+        let pt = self.open_seq(aad, self.decrypt_counter, ct)?;
+        self.decrypt_counter = next;
+        Ok(pt)
+    }
+
+    fn alg(&self) -> AeadId {
+        self.algorithm
+    }
+}
+
+impl Encrypt for Aead {
+    fn seal(&mut self, aad: &[u8], pt: &[u8]) -> Res<Vec<u8>> {
+        self.seal_message(aad, pt)
     }
 
     fn alg(&self) -> AeadId {
