@@ -42,15 +42,14 @@ impl AeadEngine {
         };
         Ok(tag)
     }
-    fn decrypt(&mut self, nonce: &[u8], pt: Payload) -> Res<Vec<u8>> {
-        let tag = match self {
-            Self::Aes128Gcm(e) => e.decrypt(&Nonce::<Aes128Gcm>::try_from(nonce)?, pt)?,
-            Self::Aes256Gcm(e) => e.decrypt(&Nonce::<Aes256Gcm>::try_from(nonce)?, pt)?,
-            Self::ChaCha20Poly1305(e) => {
-                e.decrypt(&Nonce::<ChaCha20Poly1305>::try_from(nonce)?, pt)?
-            }
+    fn decrypt(&self, nonce: [u8; NONCE_LEN], payload: Payload) -> Res<Vec<u8>> {
+        let nonce = Nonce::<Aes128Gcm>::from(nonce);
+        let plaintext = match self {
+            Self::Aes128Gcm(e) => e.decrypt(&nonce, payload)?,
+            Self::Aes256Gcm(e) => e.decrypt(&nonce, payload)?,
+            Self::ChaCha20Poly1305(e) => e.decrypt(&nonce, payload)?,
         };
-        Ok(tag)
+        Ok(plaintext)
     }
 }
 
@@ -102,10 +101,11 @@ impl Aead {
         Ok(SymKey::from(k))
     }
 
-    fn nonce(&self, seq: SequenceNumber) -> Vec<u8> {
-        let mut nonce = Vec::from(self.nonce_base);
-        for (i, n) in nonce.iter_mut().rev().take(COUNTER_LEN).enumerate() {
-            *n ^= u8::try_from((seq >> (8 * i)) & 0xff).unwrap();
+    fn nonce(&self, seq: SequenceNumber) -> [u8; NONCE_LEN] {
+        let mut nonce = self.nonce_base;
+        let counter = &mut nonce[NONCE_LEN - COUNTER_LEN..];
+        for (byte, sequence) in counter.iter_mut().zip(seq.to_be_bytes()) {
+            *byte ^= sequence;
         }
         nonce
     }
@@ -122,7 +122,7 @@ impl Aead {
     pub fn open_seq(&mut self, aad: &[u8], seq: SequenceNumber, ct: &[u8]) -> Res<Vec<u8>> {
         assert_eq!(self.mode, Mode::Decrypt);
         let nonce = self.nonce(seq);
-        let pt = self.engine.decrypt(&nonce, Payload { msg: ct, aad })?;
+        let pt = self.engine.decrypt(nonce, Payload { msg: ct, aad })?;
         Ok(pt)
     }
 }
