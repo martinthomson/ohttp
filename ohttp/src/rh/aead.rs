@@ -120,9 +120,10 @@ impl Aead {
 
 impl Decrypt for Aead {
     fn open(&mut self, aad: &[u8], ct: &[u8]) -> Res<Vec<u8>> {
-        let res = self.open_seq(aad, self.seq, ct);
+        // As in HPKE, only a successful open uses up a sequence number.
+        let pt = self.open_seq(aad, self.seq, ct)?;
         self.seq += 1;
-        res
+        Ok(pt)
     }
 
     fn alg(&self) -> AeadId {

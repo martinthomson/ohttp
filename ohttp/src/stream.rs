@@ -860,6 +860,7 @@ impl<S: AsyncRead> AsyncRead for ClientResponse<S> {
 #[cfg(test)]
 mod test {
     use std::{
+        cmp::max,
         io::{Error as IoError, ErrorKind, Result as IoResult},
         mem::discriminant,
         pin::{Pin, pin},
@@ -881,7 +882,7 @@ mod test {
         ClientRequest, Error, Hex, KeyConfig, Server, SymmetricSuite,
         hpke::{Aead, Kdf, Kem},
         stream::MAX_CHUNK_PLAINTEXT,
-        test::{KEY_ID, REQUEST, RESPONSE, init, make_config, make_mismatched},
+        test::{KEM, KEY_ID, REQUEST, RESPONSE, SYMMETRIC, init, make_config, make_mismatched},
     };
 
     #[test]
@@ -1584,5 +1585,86 @@ mod test {
             err.get_ref().unwrap().downcast_ref().unwrap(),
             Error::ChunkTooLarge
         ));
+    }
+
+    /// Check that a request with a chunk removed keeps failing,
+    /// even if it is read again after the error.
+    #[test]
+    fn removed_request_chunk() {
+        init();
+        let server_config = make_config();
+        let server = Server::new(server_config).unwrap();
+        let encoded_config = server.config().encode().unwrap();
+
+        let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
+        let (mut request_read, request_write) = Pipe::new();
+        let mut client_request = client.encapsulate_stream(request_write).unwrap();
+        client_request.write_all(REQUEST).sync_resolve().unwrap();
+        client_request.write_all(REQUEST).sync_resolve().unwrap();
+        client_request.close().sync_resolve().unwrap();
+        let mut enc_request = request_read.sync_read_to_end();
+
+        // Remove the second chunk: a length byte, the content, and a 16-byte tag.
+        // This follows the request header and the first chunk.
+        let header_len = 7 + KEM.n_enc();
+        let chunk_len = 1 + REQUEST.len() + SYMMETRIC[0].aead().n_t();
+        assert_eq!(
+            enc_request.len(),
+            header_len + 2 * chunk_len + 1 + SYMMETRIC[0].aead().n_t()
+        );
+        enc_request.drain(header_len + chunk_len..header_len + 2 * chunk_len);
+
+        let mut server_request = server.decapsulate_stream(&enc_request[..]);
+        let mut buf = [0; 64];
+        let len = server_request.read(&mut buf).sync_resolve().unwrap();
+        assert_eq!(&buf[..len], REQUEST);
+        assert!(server_request.read(&mut buf).sync_resolve().is_err());
+        assert!(server_request.read(&mut buf).sync_resolve().is_err());
+    }
+
+    /// Check that a response with a chunk removed keeps failing,
+    /// even if it is read again after the error.
+    #[test]
+    fn removed_response_chunk() {
+        init();
+        let server_config = make_config();
+        let server = Server::new(server_config).unwrap();
+        let encoded_config = server.config().encode().unwrap();
+
+        let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
+        let (mut request_read, request_write) = Pipe::new();
+        let mut client_request = client.encapsulate_stream(request_write).unwrap();
+        client_request.write_all(REQUEST).sync_resolve().unwrap();
+        client_request.close().sync_resolve().unwrap();
+        let enc_request = request_read.sync_read_to_end();
+
+        let mut server_request = server.decapsulate_stream(&enc_request[..]);
+        assert_eq!(server_request.sync_read_to_end(), REQUEST);
+
+        // The server sends two chunks, then the final chunk.
+        let (mut response_read, response_write) = Pipe::new();
+        let mut server_response = server_request.response(response_write).unwrap();
+        server_response.write_all(RESPONSE).sync_resolve().unwrap();
+        server_response.write_all(RESPONSE).sync_resolve().unwrap();
+        server_response.close().sync_resolve().unwrap();
+        let mut enc_response = response_read.sync_read_to_end();
+
+        // Remove the second chunk: a length byte, the content, and a 16-byte tag.
+        // This follows the 16-byte response nonce and the first chunk.
+        let header_len = max(SYMMETRIC[0].aead().n_n(), SYMMETRIC[0].aead().n_k());
+        let chunk_len = 1 + RESPONSE.len() + SYMMETRIC[0].aead().n_t();
+        assert_eq!(
+            enc_response.len(),
+            header_len + 2 * chunk_len + 1 + SYMMETRIC[0].aead().n_t()
+        );
+        enc_response.drain(header_len + chunk_len..header_len + 2 * chunk_len);
+
+        // The first chunk is released, but all subsequent reads fail.
+        let mut client_response = client_request.response(&enc_response[..]).unwrap();
+        let mut buf = [0; 64];
+        let len = client_response.read(&mut buf).sync_resolve().unwrap();
+        assert_eq!(&buf[..len], RESPONSE);
+        assert!(client_response.read(&mut buf).sync_resolve().is_err());
+        assert!(client_response.read(&mut buf).sync_resolve().is_err());
     }
 }
