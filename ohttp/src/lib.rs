@@ -58,6 +58,8 @@ const INFO_REQUEST: &[u8] = b"message/bhttp request";
 const LABEL_RESPONSE: &[u8] = b"message/bhttp response";
 const INFO_KEY: &[u8] = b"key";
 const INFO_NONCE: &[u8] = b"nonce";
+/// The largest response nonce across the supported AEADs.
+const MAX_ENTROPY: usize = 32;
 
 /// The type of a key identifier.
 pub type KeyId = u8;
@@ -234,11 +236,16 @@ fn export_secret<E: Exporter>(exp: &E, label: &[u8], cfg: HpkeConfig) -> Res<Sym
 }
 
 fn make_aead(mode: Mode, cfg: HpkeConfig, secret: &SymKey, enc: &[u8], nonce: &[u8]) -> Res<Aead> {
-    let mut salt = enc.to_vec();
-    salt.extend_from_slice(nonce);
+    let mut salt = [0; hpke::Kem::XWing.n_enc() + MAX_ENTROPY];
+    let salt = salt
+        .get_mut(..enc.len() + nonce.len())
+        .ok_or(Error::Internal)?;
+    let (enc_salt, nonce_salt) = salt.split_at_mut(enc.len());
+    enc_salt.copy_from_slice(enc);
+    nonce_salt.copy_from_slice(nonce);
 
     let hkdf = Hkdf::new(cfg.kdf());
-    let prk = hkdf.extract(&salt, secret)?;
+    let prk = hkdf.extract(salt, secret)?;
 
     let key = hkdf.expand_key(&prk, INFO_KEY, KeyMechanism::Aead(cfg.aead()))?;
     let iv = hkdf.expand_data(&prk, INFO_NONCE, cfg.aead().n_n())?;
@@ -390,9 +397,10 @@ mod test {
 
     pub const KEY_ID: KeyId = 1;
     pub const KEM: Kem = Kem::X25519Sha256;
+    const CHACHA: SymmetricSuite = SymmetricSuite::new(Kdf::HkdfSha256, Aead::ChaCha20Poly1305);
     pub const SYMMETRIC: &[SymmetricSuite] = &[
         SymmetricSuite::new(Kdf::HkdfSha256, Aead::Aes128Gcm),
-        SymmetricSuite::new(Kdf::HkdfSha256, Aead::ChaCha20Poly1305),
+        CHACHA,
     ];
 
     pub const REQUEST: &[u8] = &[
@@ -451,27 +459,8 @@ mod test {
 
     #[test]
     fn request_response_kdf() {
-        init();
-
         for kdf in [Kdf::HkdfSha384, Kdf::HkdfSha512] {
-            if !super::HpkeConfig::new(KEM, kdf, Aead::Aes128Gcm).supported() {
-                continue;
-            }
-
-            let symmetric = vec![SymmetricSuite::new(kdf, Aead::Aes128Gcm)];
-            let server_config = KeyConfig::new(KEY_ID, KEM, symmetric).unwrap();
-            let server = Server::new(server_config).unwrap();
-            let encoded_config = server.config().encode().unwrap();
-
-            let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
-            let (enc_request, client_response) = client.encapsulate(REQUEST).unwrap();
-
-            let (request, server_response) = server.decapsulate(&enc_request).unwrap();
-            assert_eq!(&request[..], REQUEST);
-
-            let enc_response = server_response.encapsulate(RESPONSE).unwrap();
-            let response = client_response.decapsulate(&enc_response).unwrap();
-            assert_eq!(&response[..], RESPONSE);
+            request_response_suites(KEM, &[SymmetricSuite::new(kdf, Aead::Aes128Gcm)]);
         }
     }
 
@@ -531,14 +520,17 @@ mod test {
     /// Run a full request/response round trip using the given KEM.
     /// Does nothing if the backend doesn't support that KEM.
     fn request_response_kem(kem: Kem) {
+        request_response_suites(kem, SYMMETRIC);
+    }
+
+    fn request_response_suites(kem: Kem, suites: &[SymmetricSuite]) {
         init();
 
-        if !HpkeConfig::new(kem, Kdf::HkdfSha256, Aead::Aes128Gcm).supported() {
-            trace!("{kem:?} not supported, skipping");
-            return;
-        }
-
-        let server_config = KeyConfig::new(KEY_ID, kem, Vec::from(SYMMETRIC)).unwrap();
+        let server_config = match KeyConfig::new(KEY_ID, kem, suites.to_vec()) {
+            Ok(config) => config,
+            Err(Error::Unsupported) => return,
+            Err(error) => panic!("could not create {kem:?} configuration: {error}"),
+        };
         let server = Server::new(server_config).unwrap();
         let encoded_config = server.config().encode().unwrap();
         trace!("{kem:?} Config: {}", Hex(&encoded_config));
@@ -559,9 +551,16 @@ mod test {
         trace!("Response: {}", Hex(RESPONSE));
     }
 
+    #[cfg(feature = "rust-hpke")]
+    #[test]
+    fn request_response_xwing_chacha() {
+        request_response_suites(Kem::XWing, &[CHACHA]);
+    }
+
     #[test]
     fn request_response() {
         request_response_kem(KEM);
+        request_response_suites(KEM, &[CHACHA]);
     }
 
     #[test]
