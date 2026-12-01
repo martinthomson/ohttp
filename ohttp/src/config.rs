@@ -62,6 +62,7 @@ pub struct KeyConfig {
 }
 
 impl KeyConfig {
+    /// Returns `true` if this KEM is preferred to `other`.
     pub(crate) fn is_preferred(&self, other: &Self) -> bool {
         self.kem.is_preferred(other.kem)
     }
@@ -194,10 +195,10 @@ impl KeyConfig {
 
         let (pk_buf, mut suites) = encoded_config
             .split_at_checked(kem.n_pk())
-            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+            .ok_or(Error::Truncated)?;
         let sym_len = usize::from(suites.read_u16::<NetworkEndian>()?);
         if suites.len() < sym_len {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+            return Err(Error::Truncated);
         }
         if suites.len() != sym_len || sym_len == 0 || sym_len % 4 != 0 {
             return Err(Error::Format);
