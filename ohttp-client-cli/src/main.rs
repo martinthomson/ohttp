@@ -9,7 +9,7 @@ fn main() {
     init();
     env_logger::try_init().unwrap();
 
-    let mut input = io::BufReader::new(io::stdin());
+    let mut input = io::stdin().lock();
     print!("Config: ");
     io::stdout().flush().unwrap();
     let mut cfg = String::new();
