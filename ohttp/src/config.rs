@@ -203,7 +203,7 @@ impl KeyConfig {
         if !kem_config.supported() {
             return Err(Error::Unsupported);
         }
-        let mut symmetric = Vec::with_capacity(sym_len / 4);
+        let mut symmetric = Vec::new();
         while !suites.is_empty() {
             let kdf = Kdf::try_from(suites.read_u16::<NetworkEndian>()?);
             let aead = AeadId::try_from(suites.read_u16::<NetworkEndian>()?);
