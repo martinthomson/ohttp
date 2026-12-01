@@ -131,21 +131,24 @@ fn generate_reply(servers: &GatewayKeys, enc_request: &[u8], mode: Mode) -> Res<
 }
 
 fn write_target_reply(request: &[u8], mode: Mode) -> Result<Vec<u8>, bhttp::Error> {
-    let bin_request = Message::read_bhttp(&mut Cursor::new(request))?;
+    let mut request = Cursor::new(request);
+    let bin_request = Message::read_bhttp(&mut request)?;
     if !bin_request.control().is_request() {
         return Err(bhttp::Error::ExpectedRequest);
     }
 
-    let mut bin_response = Message::response(StatusCode::OK);
-    bin_response.write_content(b"Received:\r\n---8<---\r\n");
-    let mut tmp = Vec::new();
-    bin_request.write_http(&mut tmp)?;
-    bin_response.write_content(&tmp);
-    bin_response.write_content(b"--->8---\r\n");
+    // Estimate the echo size from the parsed message, excluding trailing padding.
+    let parsed_len = usize::try_from(request.position()).unwrap();
+    let mut content = Vec::with_capacity(parsed_len + 128);
+    content.extend_from_slice(b"Received:\r\n---8<---\r\n");
+    bin_request.write_http(&mut content)?;
+    content.extend_from_slice(b"--->8---\r\n");
 
-    let mut response = Vec::new();
-    bin_response.write_bhttp(mode, &mut response)?;
-    Ok(response)
+    let mut response = Message::response(StatusCode::OK);
+    let mut wire = Vec::with_capacity(content.len() + 16);
+    response.set_content(content);
+    response.write_bhttp(mode, &mut wire)?;
+    Ok(wire)
 }
 
 fn serve(body: &[u8], servers: &GatewayKeys, mode: Mode) -> http::Result<Response> {
@@ -387,6 +390,35 @@ mod tests {
                 assert_eq!(body, b"Request error");
             } else {
                 assert!(body.starts_with(b"Error: "));
+            }
+        }
+    }
+
+    #[test]
+    fn reply_preserves_echo_in_both_modes() {
+        for (size, trailers) in [(0, false), (0, true), (16 * 1024, true)] {
+            let mut request = Message::request(
+                b"POST".to_vec(),
+                b"https".to_vec(),
+                b"example.com".to_vec(),
+                b"/".to_vec(),
+            );
+            request.write_content(vec![b'x'; size]);
+            if trailers {
+                request.put_trailer(b"checksum", b"test");
+            }
+            let mut expected = b"Received:\r\n---8<---\r\n".to_vec();
+            request.write_http(&mut expected).unwrap();
+            expected.extend_from_slice(b"--->8---\r\n");
+            let modes = [Mode::KnownLength, Mode::IndeterminateLength];
+            for input in modes {
+                let mut wire = Vec::new();
+                request.write_bhttp(input, &mut wire).unwrap();
+                wire.extend_from_slice(&[0; 16]);
+                for output in modes {
+                    let reply = super::write_target_reply(&wire, output).unwrap();
+                    assert_echo_reply(reply, output, &expected);
+                }
             }
         }
     }
