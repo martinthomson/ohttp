@@ -235,6 +235,7 @@ impl HpkeR {
 
 impl Decrypt for HpkeR {
     fn open(&mut self, aad: &[u8], ct: &[u8]) -> Res<Vec<u8>> {
+        std::ffi::c_int::try_from(ct.len()).map_err(|_| crate::Error::Internal)?;
         let mut out: *mut sys::SECItem = null_mut();
         secstatus_to_res(unsafe {
             sys::PK11_HPKE_Open(
