@@ -6,7 +6,7 @@ use std::{
     io::{Cursor, Error as IoError, Result as IoResult},
     mem,
     pin::{Pin, pin},
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 use futures::{AsyncRead, Stream, TryStreamExt, stream::unfold};
@@ -100,6 +100,65 @@ impl AsyncReadFieldSection for FieldSection {
     }
 }
 
+/// A source that retains what is read from it until `commit()` is called.
+/// Reading an item (control data or a field section) can be abandoned part way,
+/// either because the future that was reading is dropped or because it failed.
+/// The bytes of that item are then only held here, so `rewind()` makes it
+/// possible to read the item again from its start.
+struct Replay<S> {
+    src: S,
+    /// The bytes that were read from `src` since the last call to `commit()`.
+    buf: Vec<u8>,
+    /// How much of `buf` has been passed on.
+    pos: usize,
+}
+
+impl<S> Replay<S> {
+    fn new(src: S) -> Self {
+        Self {
+            src,
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+
+    /// Go back to the point of the last call to `commit()`.
+    fn rewind(&mut self) {
+        self.pos = 0;
+    }
+
+    /// Mark everything that has been read as having been fully processed.
+    fn commit(&mut self) {
+        self.buf.clear();
+        self.pos = 0;
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Replay<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<IoResult<usize>> {
+        let this = &mut *self;
+
+        // Start with what was retained ...
+        let retained = &this.buf[this.pos..];
+        let replayed = min(retained.len(), buf.len());
+        if replayed > 0 {
+            buf[..replayed].copy_from_slice(&retained[..replayed]);
+            this.pos += replayed;
+            return Poll::Ready(Ok(replayed));
+        }
+
+        // ... otherwise, read from the source, retaining what it provides.
+        let read = ready!(pin!(&mut this.src).poll_read(cx, buf))?;
+        this.buf.extend_from_slice(&buf[..read]);
+        this.pos = this.buf.len();
+        Poll::Ready(Ok(read))
+    }
+}
+
 #[derive(Default)]
 enum BodyState {
     // The starting state.
@@ -164,19 +223,26 @@ pub struct AsyncMessage<S> {
     // Whether this is a request and which mode.
     mode: Option<Mode>,
     state: AsyncMessageState,
-    src: S,
+    // Control data and field sections are read through `Replay`,
+    // so that an incomplete read does not lose any of the message.
+    // The body tracks its own progress in `BodyState` and reads `src.src` directly.
+    src: Replay<S>,
 }
 
 unsafe impl<S: Send> Send for AsyncMessage<S> {}
 
 impl<S: AsyncRead + Unpin> AsyncMessage<S> {
     async fn next_info(&mut self) -> Res<Option<InformationalResponse>> {
+        // A previous attempt to read might not have finished.
+        // `self.state` only tracks complete items, so start over on this one.
+        self.src.rewind();
         let request = if matches!(self.state, AsyncMessageState::Init) {
             // Read control data ...
             let t = read_varint(&mut self.src).await?.ok_or(Error::Truncated)?;
             let request = t == 0 || t == 2;
             self.mode = Some(Mode::try_from(t)?);
             self.state = AsyncMessageState::Informational(request);
+            self.src.commit();
             request
         } else {
             // ... or recover it.
@@ -190,9 +256,11 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
         if let Some(status) = control.informational() {
             let mode = self.mode.unwrap();
             let fields = FieldSection::async_read(mode, &mut self.src, true).await?;
+            self.src.commit();
             Ok(Some(InformationalResponse::new(status, fields)))
         } else {
             self.state = AsyncMessageState::Header(control);
+            self.src.commit();
             Ok(None)
         }
     }
@@ -231,7 +299,9 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
 
         if matches!(self.state, AsyncMessageState::Header(_)) {
             let mode = self.mode.unwrap();
+            self.src.rewind();
             let hfields = FieldSection::async_read(mode, &mut self.src, true).await?;
+            self.src.commit();
 
             let AsyncMessageState::Header(control) = mem::replace(
                 &mut self.state,
@@ -332,7 +402,7 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
         // This doesn't use `ReadVarint` or any convenience functions because we
         // need to track the state and we don't want the borrow checker to flip out.
         if let AsyncMessageState::Body(BodyState::ReadLength { buf, read }) = &mut self.state {
-            if let Some(res) = Self::read_body_len(cx, &mut self.src, first, read, buf) {
+            if let Some(res) = Self::read_body_len(cx, &mut self.src.src, first, read, buf) {
                 return res;
             }
             if *read == 8 {
@@ -352,7 +422,7 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
         match &mut self.state {
             AsyncMessageState::Body(BodyState::ReadData { remaining }) => {
                 let amount = min(*remaining, buf.len());
-                let res = pin!(&mut self.src).poll_read(cx, &mut buf[..amount]);
+                let res = pin!(&mut self.src.src).poll_read(cx, &mut buf[..amount]);
                 match res {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(Ok(0)) => poll_error(Error::Truncated),
@@ -397,8 +467,10 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
     /// Never.
     pub async fn trailer(&mut self) -> Res<FieldSection> {
         if matches!(self.state, AsyncMessageState::Trailer) {
+            self.src.rewind();
             let trailer =
                 FieldSection::async_read(self.mode.unwrap(), &mut self.src, false).await?;
+            self.src.commit();
             self.state = AsyncMessageState::Done;
             Ok(trailer)
         } else {
@@ -417,7 +489,7 @@ impl AsyncReadMessage for Message {
         AsyncMessage {
             mode: None,
             state: AsyncMessageState::Init,
-            src,
+            src: Replay::new(src),
         }
     }
 }
@@ -426,8 +498,8 @@ impl AsyncReadMessage for Message {
 mod test {
     use std::pin::pin;
 
-    use futures::{AsyncReadExt, FutureExt, TryStreamExt};
-    use sync_async::{Dribble, SyncRead, SyncResolve, SyncTryCollect};
+    use futures::{AsyncReadExt, FutureExt, StreamExt, TryStreamExt};
+    use sync_async::{Dribble, Stutter, SyncRead, SyncResolve, SyncTryCollect};
 
     use crate::{Error, Message, Mode, StatusCode, stream::AsyncReadMessage};
 
@@ -692,5 +764,84 @@ mod test {
         }
         let trailer = pin!(msg.trailer()).sync_resolve().unwrap();
         assert!(trailer.is_empty());
+    }
+
+    /// Discarding the stream of informational responses at any point,
+    /// including when it is part way through reading one,
+    /// leaves the message intact.
+    #[test]
+    fn informational_discard() {
+        // A 103 with a field value that looks like a 200 response, then a 403.
+        const MSG: &[u8] = &[3, 64, 103, 1, 97, 6, 64, 200, 1, 120, 1, 121, 0, 65, 147, 0];
+        for polls in 0..=MSG.len() * 2 {
+            let mut src = MSG;
+            let mut msg = Message::async_read(Stutter::new(Dribble::new(&mut src)));
+            {
+                let mut info = pin!(msg.informational().fuse());
+                for _ in 0..polls {
+                    _ = info.next().now_or_never();
+                }
+            }
+            let hdr = pin!(msg.header()).sync_resolve().unwrap();
+            assert_eq!(hdr.control(), &403_u16);
+            assert!(hdr.is_empty());
+        }
+    }
+
+    /// Abandoning `header()` or `trailer()` part way leaves the message intact.
+    #[test]
+    fn header_trailer_discard() {
+        // A 103, a 200 with one field, content, and a trailer with one field.
+        const MSG: &[u8] = &[
+            3, 64, 103, 1, 97, 1, 98, 0, 64, 200, 1, 99, 2, 64, 200, 0, 1, 100, 0, 1, 101, 2, 64,
+            200, 0,
+        ];
+        for polls in 0..=MSG.len() * 2 {
+            let mut src = MSG;
+            let mut msg = Message::async_read(Stutter::new(Dribble::new(&mut src)));
+            // Each of these attempts is abandoned after being polled once.
+            let hdr = (0..polls)
+                .find_map(|_| pin!(msg.header()).now_or_never())
+                .unwrap_or_else(|| pin!(msg.header()).sync_resolve())
+                .unwrap();
+            assert_eq!(hdr.control(), &200_u16);
+            assert_eq!(hdr.len(), 1);
+            assert_eq!(hdr.get(b"c"), Some(&[64, 200][..]));
+
+            assert_eq!(pin!(msg.body().unwrap()).sync_read_to_end(), b"d");
+
+            let trailer = (0..polls)
+                .find_map(|_| pin!(msg.trailer()).now_or_never())
+                .unwrap_or_else(|| pin!(msg.trailer()).sync_resolve())
+                .unwrap();
+            assert_eq!(trailer.len(), 1);
+            assert_eq!(trailer.get(b"e"), Some(&[64, 200][..]));
+        }
+    }
+
+    /// Reading makes progress even if it is abandoned every time that it blocks.
+    #[test]
+    fn header_restart() {
+        const MSG: &[u8] = &[1, 64, 200, 5, 1, 97, 2, 64, 200];
+        let mut src = MSG;
+        let mut msg = Message::async_read(Stutter::new(Dribble::new(&mut src)));
+        let hdr = (0..=MSG.len() * 2)
+            .find_map(|_| pin!(msg.header()).now_or_never())
+            .unwrap()
+            .unwrap();
+        assert_eq!(hdr.control(), &200_u16);
+        assert_eq!(hdr.get(b"a"), Some(&[64, 200][..]));
+    }
+
+    /// After a failure, reading does not continue from the point of failure.
+    #[test]
+    fn informational_error() {
+        // A 103 with a malformed field section, then a 200.
+        let mut src = &[1, 64, 103, 2, 5, 120, 64, 200, 0][..];
+        let mut msg = Message::async_read(&mut src);
+        for _ in 0..2 {
+            let err = pin!(msg.header()).sync_resolve().unwrap_err();
+            assert!(matches!(err, Error::Truncated));
+        }
     }
 }
