@@ -100,15 +100,13 @@ impl AsyncReadFieldSection for FieldSection {
     }
 }
 
-#[derive(Default)]
 enum BodyState {
-    // The starting state.
-    #[default]
-    Init,
     // When reading the length, use this.
+    // `first` is set for the first chunk, where the length can be absent.
     ReadLength {
         buf: [u8; 8],
         read: usize,
+        first: bool,
     },
     // When reading the data, track how much is left.
     ReadData {
@@ -117,10 +115,11 @@ enum BodyState {
 }
 
 impl BodyState {
-    fn read_len() -> Self {
+    fn read_len(first: bool) -> Self {
         Self::ReadLength {
             buf: [0; 8],
             read: 0,
+            first,
         }
     }
 }
@@ -235,7 +234,7 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
 
             let AsyncMessageState::Header(control) = mem::replace(
                 &mut self.state,
-                AsyncMessageState::Body(BodyState::default()),
+                AsyncMessageState::Body(BodyState::read_len(true)),
             ) else {
                 unreachable!();
             };
@@ -319,33 +318,24 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
     }
 
     fn read_body(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<IoResult<usize>> {
-        // The length that precedes the first chunk can be absent.
-        // Only allow that for the first chunk (if indeterminate length).
-        let first = if let AsyncMessageState::Body(BodyState::Init) = &self.state {
-            self.body_state(BodyState::read_len());
-            true
-        } else {
-            false
-        };
-
         // Read the length.  This uses `read_body_len` to track the state of this reading.
         // This doesn't use `ReadVarint` or any convenience functions because we
         // need to track the state and we don't want the borrow checker to flip out.
-        if let AsyncMessageState::Body(BodyState::ReadLength { buf, read }) = &mut self.state {
-            if let Some(res) = Self::read_body_len(cx, &mut self.src, first, read, buf) {
+        if let AsyncMessageState::Body(BodyState::ReadLength { buf, read, first }) = &mut self.state
+        {
+            if let Some(res) = Self::read_body_len(cx, &mut self.src, *first, read, buf) {
                 return res;
             }
-            if *read == 8 {
-                match usize::try_from(u64::from_be_bytes(*buf)) {
-                    Ok(0) => {
-                        self.body_done();
-                        return Poll::Ready(Ok(0));
-                    }
-                    Ok(remaining) => {
-                        self.body_state(BodyState::ReadData { remaining });
-                    }
-                    Err(e) => return poll_error(Error::IntRange(e)),
+            // `read_body_len` only returns `None` once the length is complete.
+            match usize::try_from(u64::from_be_bytes(*buf)) {
+                Ok(0) => {
+                    self.body_done();
+                    return Poll::Ready(Ok(0));
                 }
+                Ok(remaining) => {
+                    self.body_state(BodyState::ReadData { remaining });
+                }
+                Err(e) => return poll_error(Error::IntRange(e)),
             }
         }
 
@@ -361,7 +351,7 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
                         if *remaining == 0 {
                             let mode = self.mode.unwrap();
                             if mode == Mode::IndeterminateLength {
-                                self.body_state(BodyState::read_len());
+                                self.body_state(BodyState::read_len(false));
                             } else {
                                 self.body_done();
                             }
@@ -427,7 +417,7 @@ mod test {
     use std::pin::pin;
 
     use futures::{AsyncReadExt, FutureExt, TryStreamExt};
-    use sync_async::{Dribble, SyncRead, SyncResolve, SyncTryCollect};
+    use sync_async::{Dribble, Stutter, SyncRead, SyncResolve, SyncTryCollect};
 
     use crate::{Error, Message, Mode, StatusCode, stream::AsyncReadMessage};
 
@@ -692,5 +682,20 @@ mod test {
         }
         let trailer = pin!(msg.trailer()).sync_resolve().unwrap();
         assert!(trailer.is_empty());
+    }
+
+    #[test]
+    fn absent_body() {
+        let mut msg = Message::async_read(Stutter::new(Dribble::new(&[3, 64, 200, 0][..])));
+        assert!(
+            msg.informational()
+                .sync_collect::<Vec<_>>()
+                .unwrap()
+                .is_empty()
+        );
+        let hdr = pin!(msg.header()).sync_resolve().unwrap();
+        assert_eq!(hdr.control().status(), Some(StatusCode::OK));
+        assert_eq!(pin!(msg.body().unwrap()).sync_read_to_end(), [] as [u8; 0]);
+        assert!(pin!(msg.trailer()).sync_resolve().unwrap().is_empty());
     }
 }
