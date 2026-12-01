@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     Hex,
-    crypto::{Decrypt, Encrypt},
+    crypto::{Decrypt, Encrypt, next_sequence},
     err::{Error, Res},
     hpke::Aead as AeadId,
 };
@@ -179,8 +179,9 @@ impl Decrypt for Aead {
         assert_eq!(self.mode, Mode::Decrypt);
         // Note: NSS doesn't do any nonce generation for decryption, which is CRAZY.
         // As in HPKE, only a successful open uses up a sequence number.
+        let next = next_sequence(self.decrypt_counter)?;
         let pt = self.open_seq(aad, self.decrypt_counter, ct)?;
-        self.decrypt_counter += 1;
+        self.decrypt_counter = next;
         Ok(pt)
     }
 
@@ -400,6 +401,7 @@ mod test {
             let ct = e.seal(&[], PT).unwrap();
             trace!("ct{i}: {}", Hex(&ct));
 
+            assert!(d.open(b"wrong aad", &ct).is_err());
             let pt = d.open(&[], &ct).unwrap();
             assert_eq!(pt, PT);
         }

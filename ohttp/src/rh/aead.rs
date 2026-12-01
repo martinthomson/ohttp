@@ -6,7 +6,7 @@ use ::chacha20poly1305::ChaCha20Poly1305;
 
 use super::SymKey;
 use crate::{
-    crypto::{Decrypt, Encrypt},
+    crypto::{Decrypt, Encrypt, next_sequence},
     err::Res,
     hpke::Aead as AeadId,
 };
@@ -121,8 +121,9 @@ impl Aead {
 impl Decrypt for Aead {
     fn open(&mut self, aad: &[u8], ct: &[u8]) -> Res<Vec<u8>> {
         // As in HPKE, only a successful open uses up a sequence number.
+        let next = next_sequence(self.seq)?;
         let pt = self.open_seq(aad, self.seq, ct)?;
-        self.seq += 1;
+        self.seq = next;
         Ok(pt)
     }
 
@@ -136,7 +137,7 @@ impl Encrypt for Aead {
         assert_eq!(self.mode, Mode::Encrypt);
         // A copy for the nonce generator to write into.  But we don't use the value.
         let nonce = self.nonce(self.seq);
-        self.seq += 1;
+        self.seq = next_sequence(self.seq)?;
         let ct = self.engine.encrypt(&nonce, Payload { msg: pt, aad })?;
         Ok(ct)
     }
@@ -306,6 +307,7 @@ mod test {
             let ct = e.seal(&[], PT).unwrap();
             trace!("ct{i}: {}", Hex(&ct));
 
+            assert!(d.open(b"wrong aad", &ct).is_err());
             let pt = d.open(&[], &ct).unwrap();
             assert_eq!(pt, PT);
         }
