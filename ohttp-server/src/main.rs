@@ -163,7 +163,19 @@ async fn tls_connections(
                         None
                     }
                 },
-                Err(e) => Some(Err(e)),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    tokio::task::yield_now().await;
+                    None
+                }
+                Err(error) => Some(Err(error)),
             }
         }
     }))
