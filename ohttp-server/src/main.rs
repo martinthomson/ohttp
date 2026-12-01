@@ -1,10 +1,12 @@
 #![deny(warnings, clippy::pedantic)]
 
+#[cfg(feature = "nss")]
+use std::sync::Mutex;
 use std::{
     io::Cursor,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use bhttp::{Message, Mode, StatusCode};
@@ -22,6 +24,9 @@ use tokio_stream::wrappers::TcpListenerStream;
 use warp::Filter;
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
+#[cfg(feature = "rust-hpke")]
+type GatewayKeys = Vec<OhttpServer>;
+#[cfg(feature = "nss")]
 type GatewayKeys = Mutex<Vec<OhttpServer>>;
 
 fn load_tls_config(cert_path: &Path, key_path: &Path) -> Res<ServerConfig> {
@@ -109,11 +114,14 @@ impl Args {
 
 fn generate_reply(servers: &GatewayKeys, enc_request: &[u8], mode: Mode) -> Res<Vec<u8>> {
     let id = usize::from(*enc_request.first().ok_or(ohttp::Error::Truncated)?);
-    let servers = servers.lock().unwrap();
-    let (request, server_response) = servers
-        .get(id)
-        .ok_or(ohttp::Error::KeyId)?
-        .decapsulate(enc_request)?;
+    let (request, server_response) = {
+        #[cfg(feature = "nss")]
+        let servers = servers.lock().unwrap();
+        servers
+            .get(id)
+            .ok_or(ohttp::Error::KeyId)?
+            .decapsulate(enc_request)?
+    };
     Ok(server_response.encapsulate(&write_target_reply(&request, mode)?)?)
 }
 
@@ -181,6 +189,7 @@ fn gateway_filter(
     ohttp: Vec<OhttpServer>,
     mode: Mode,
 ) -> impl Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
+    #[cfg(feature = "nss")]
     let ohttp = Mutex::new(ohttp);
     warp::post()
         .and(warp::path::end())
