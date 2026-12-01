@@ -8,7 +8,7 @@ use std::{
 };
 
 use bhttp::{Message, Mode, StatusCode};
-use futures_util::stream::StreamExt;
+use futures_util::stream::{Stream, StreamExt};
 use ohttp::{
     KeyConfig, Server as OhttpServer, SymmetricSuite,
     hpke::{Aead, Kdf, Kem},
@@ -17,7 +17,7 @@ use rustls::ServerConfig;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use structopt::StructOpt;
 use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_stream::wrappers::TcpListenerStream;
 use warp::Filter;
 
@@ -68,7 +68,11 @@ fn generate_reply(
 ) -> Res<Vec<u8>> {
     let ohttp = ohttp_ref.lock().unwrap();
     let (request, server_response) = ohttp.decapsulate(enc_request)?;
-    let bin_request = Message::read_bhttp(&mut Cursor::new(&request[..]))?;
+    Ok(server_response.encapsulate(&write_target_reply(&request, mode)?)?)
+}
+
+fn write_target_reply(request: &[u8], mode: Mode) -> Result<Vec<u8>, bhttp::Error> {
+    let bin_request = Message::read_bhttp(&mut Cursor::new(request))?;
 
     let mut bin_response = Message::response(StatusCode::OK);
     bin_response.write_content(b"Received:\r\n---8<---\r\n");
@@ -79,8 +83,7 @@ fn generate_reply(
 
     let mut response = Vec::new();
     bin_response.write_bhttp(mode, &mut response)?;
-    let enc_response = server_response.encapsulate(&response)?;
-    Ok(enc_response)
+    Ok(response)
 }
 
 #[allow(clippy::unused_async)]
@@ -113,12 +116,7 @@ fn with_ohttp(
     warp::any().map(move || Arc::clone(&ohttp))
 }
 
-#[tokio::main]
-async fn main() -> Res<()> {
-    let args = Args::from_args();
-    ::ohttp::init();
-    env_logger::try_init().unwrap();
-
+fn new_server() -> Res<OhttpServer> {
     let config = KeyConfig::new(
         0,
         Kem::X25519Sha256,
@@ -127,24 +125,28 @@ async fn main() -> Res<()> {
             SymmetricSuite::new(Kdf::HkdfSha256, Aead::ChaCha20Poly1305),
         ],
     )?;
-    let ohttp = OhttpServer::new(config)?;
-    println!(
-        "Config: {}",
-        hex::encode(KeyConfig::encode_list(&[ohttp.config()])?)
-    );
-    let mode = args.mode();
+    Ok(OhttpServer::new(config)?)
+}
 
-    let filter = warp::post()
+fn gateway_filter(
+    ohttp: OhttpServer,
+    mode: Mode,
+) -> impl Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
+    warp::post()
         .and(warp::path::end())
         .and(warp::body::bytes())
         .and(with_ohttp(Arc::new(Mutex::new(ohttp))))
         .and(warp::any().map(move || mode))
-        .and_then(serve);
+        .and_then(serve)
+}
 
+async fn tls_connections(
+    args: &Args,
+) -> Res<impl Stream<Item = std::io::Result<TlsStream<tokio::net::TcpStream>>>> {
     let tls_config = Arc::new(load_tls_config(&args.certificate, &args.key)?);
     let acceptor = TlsAcceptor::from(tls_config);
     let listener = TcpListener::bind(args.address).await?;
-    let incoming = TcpListenerStream::new(listener).filter_map(move |conn| {
+    Ok(TcpListenerStream::new(listener).filter_map(move |conn| {
         let acceptor = acceptor.clone();
         async move {
             match conn {
@@ -158,8 +160,22 @@ async fn main() -> Res<()> {
                 Err(e) => Some(Err(e)),
             }
         }
-    });
+    }))
+}
 
+#[tokio::main]
+async fn main() -> Res<()> {
+    let args = Args::from_args();
+    ::ohttp::init();
+    env_logger::try_init().unwrap();
+
+    let ohttp = new_server()?;
+    println!(
+        "Config: {}",
+        hex::encode(KeyConfig::encode_list(&[ohttp.config()])?)
+    );
+    let filter = gateway_filter(ohttp, args.mode());
+    let incoming = tls_connections(&args).await?;
     warp::serve(filter).serve_incoming(incoming).await;
 
     Ok(())
