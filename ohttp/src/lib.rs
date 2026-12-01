@@ -737,76 +737,94 @@ mod test {
         assert_eq!(&response[..], RESPONSE);
     }
 
+    fn selected_config(encoded: &[u8]) -> (KeyId, Kem) {
+        let client = ClientRequest::from_encoded_config_list(encoded).unwrap();
+        let (request, _) = client.encapsulate(REQUEST).unwrap();
+        let [id, high, low] = request[..3].try_into().unwrap();
+        (id, Kem::try_from(u16::from_be_bytes([high, low])).unwrap())
+    }
+
     #[test]
-    fn request_from_config_list_prefers_x_wing() {
+    fn request_from_config_list_keeps_first_equal_kem() {
         init();
         let first = make_config();
         let mut second = first.clone();
         second.key_id += 1;
-        let classical = KeyConfig::encode_list(&[&first, &second]).unwrap();
-        let select = |encoded: &[u8]| {
-            let client = ClientRequest::from_encoded_config_list(encoded).unwrap();
-            let (request, _) = client.encapsulate(REQUEST).unwrap();
-            let [id, high, low] = request[..3].try_into().unwrap();
-            (id, Kem::try_from(u16::from_be_bytes([high, low])).unwrap())
-        };
-        assert_eq!(select(&classical), (KEY_ID, KEM));
+        for entries in [[&first, &second], [&second, &first]] {
+            let encoded = KeyConfig::encode_list(&entries).unwrap();
+            assert_eq!(selected_config(&encoded), (entries[0].key_id, KEM));
+        }
+    }
 
-        #[cfg(feature = "rust-hpke")]
-        {
-            let [p256, p384, p521] = [
-                (KEY_ID + 4, Kem::P256Sha256),
-                (KEY_ID + 5, Kem::P384Sha384),
-                (KEY_ID + 6, Kem::P521Sha512),
-            ]
-            .map(|(id, kem)| KeyConfig::new(id, kem, SYMMETRIC.to_vec()).unwrap());
-            for [preferred, other] in [[&first, &p256], [&p256, &p384], [&p384, &p521]] {
-                for entries in [[preferred, other], [other, preferred]] {
-                    let wire = KeyConfig::encode_list(&entries).unwrap();
-                    assert_eq!(select(&wire), (preferred.key_id, preferred.kem));
-                }
-            }
+    #[cfg(feature = "rust-hpke")]
+    #[test]
+    fn request_from_config_list_respects_kem_preference() {
+        init();
+        let configs = [
+            (KEY_ID, Kem::XWing),
+            (KEY_ID + 1, Kem::X25519Sha256),
+            (KEY_ID + 2, Kem::P256Sha256),
+            (KEY_ID + 3, Kem::P384Sha384),
+            (KEY_ID + 4, Kem::P521Sha512),
+        ]
+        .map(|(id, kem)| KeyConfig::new(id, kem, SYMMETRIC.to_vec()).unwrap());
 
-            let xwing = KeyConfig::new(KEY_ID + 2, Kem::XWing, SYMMETRIC.to_vec()).unwrap();
-            let mut unusable = KeyConfig::encode_list(&[&xwing]).unwrap();
-            let suites_start = unusable.len() - SYMMETRIC.len() * 4;
-            unusable[suites_start..].fill(0);
-            assert!(matches!(
-                ClientRequest::from_encoded_config_list(&unusable),
-                Err(Error::Unsupported)
-            ));
-            unusable.extend_from_slice(&classical);
-            assert_eq!(select(&unusable), (KEY_ID, KEM));
-
-            let mut second_xwing = xwing.clone();
-            second_xwing.key_id += 1;
-            for configs in [
-                [&first, &xwing, &second_xwing],
-                [&xwing, &first, &second_xwing],
-            ] {
-                let mut list = KeyConfig::encode_list(&configs).unwrap();
-                assert_eq!(select(&list), (xwing.key_id, Kem::XWing));
-                list.extend_from_slice(&[0, 1]);
-                assert!(matches!(
-                    ClientRequest::from_encoded_config_list(&list),
-                    Err(Error::Truncated)
-                ));
+        for (preferred, other) in configs.iter().zip(&configs[1..]) {
+            for entries in [[preferred, other], [other, preferred]] {
+                let encoded = KeyConfig::encode_list(&entries).unwrap();
+                assert_eq!(selected_config(&encoded), (preferred.key_id, preferred.kem));
             }
         }
+    }
 
-        let mut invalid = classical.clone();
-        invalid.extend_from_slice(&[0, 3, KEY_ID]);
-        invalid.extend_from_slice(&u16::from(Kem::XWing).to_be_bytes());
+    #[test]
+    fn request_from_config_list_skips_unsupported_suites() {
+        init();
+        let kem = if cfg!(feature = "rust-hpke") {
+            Kem::XWing
+        } else {
+            KEM
+        };
+        let unusable = KeyConfig::new(KEY_ID + 1, kem, SYMMETRIC.to_vec()).unwrap();
+        let mut encoded = KeyConfig::encode_list(&[unusable]).unwrap();
+        let suites_start = encoded.len() - SYMMETRIC.len() * size_of::<[u16; 2]>();
+        encoded[suites_start..].fill(0);
         assert!(matches!(
-            ClientRequest::from_encoded_config_list(&invalid),
-            Err(Error::Truncated)
+            ClientRequest::from_encoded_config_list(&encoded),
+            Err(Error::Unsupported)
         ));
 
-        let mut truncated = classical;
-        truncated.extend_from_slice(&[0, 1]);
+        encoded.extend(KeyConfig::encode_list(&[make_config()]).unwrap());
+        assert_eq!(selected_config(&encoded), (KEY_ID, KEM));
+    }
+
+    #[test]
+    fn request_from_config_list_rejects_truncated_entries() {
+        init();
+        let valid = KeyConfig::encode_list(&[make_config()]).unwrap();
+        let [high, low] = u16::from(Kem::XWing).to_be_bytes();
+        for tail in [&[0, 1][..], &[0, 3, KEY_ID, high, low]] {
+            let mut encoded = valid.clone();
+            encoded.extend_from_slice(tail);
+            assert!(matches!(
+                ClientRequest::from_encoded_config_list(&encoded),
+                Err(Error::Truncated)
+            ));
+        }
+    }
+
+    #[test]
+    fn request_from_config_list_rejects_extra_bytes_in_entry() {
+        init();
+        let config = make_config();
+        let mut encoded = KeyConfig::encode_list(&[&config]).unwrap();
+        let mut extra = config.encode().unwrap();
+        extra.push(0);
+        encoded.extend_from_slice(&u16::try_from(extra.len()).unwrap().to_be_bytes());
+        encoded.extend(extra);
         assert!(matches!(
-            ClientRequest::from_encoded_config_list(&truncated),
-            Err(Error::Truncated)
+            ClientRequest::from_encoded_config_list(&encoded),
+            Err(Error::Format)
         ));
     }
 }
