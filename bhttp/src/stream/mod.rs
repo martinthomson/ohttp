@@ -2,7 +2,7 @@
 #![allow(clippy::incompatible_msrv)] // This module uses features from rust 1.82
 
 use std::{
-    cmp::min,
+    cmp::{max, min},
     io::{Cursor, Error as IoError, Result as IoResult},
     mem,
     pin::{Pin, pin},
@@ -19,6 +19,10 @@ use crate::{
 };
 mod int;
 mod vec;
+
+/// The default for the most that is retained while reading
+/// control data or a field section; see [`AsyncMessage::set_replay_limit`].
+pub const DEFAULT_REPLAY_LIMIT: usize = 65536;
 
 trait AsyncReadControlData: Sized {
     async fn async_read<S: AsyncRead + Unpin>(request: bool, src: S) -> Res<Self>;
@@ -105,12 +109,23 @@ impl AsyncReadFieldSection for FieldSection {
 /// either because the future that was reading is dropped or because it failed.
 /// The bytes of that item are then only held here, so `rewind()` makes it
 /// possible to read the item again from its start.
+///
+/// At most `limit` bytes are retained.  An item that is larger than that
+/// can still be read, but only by a single attempt that runs to completion.
 struct Replay<S> {
     src: S,
     /// The bytes that were read from `src` since the last call to `commit()`.
     buf: Vec<u8>,
     /// How much of `buf` has been passed on.
     pos: usize,
+    /// The most that `buf` can hold.
+    limit: usize,
+    /// Whether anything is retained.  This is turned off for content,
+    /// which is not read in a way that needs to be replayed.
+    retain: bool,
+    /// Set when more than `limit` bytes were read since the last call to `commit()`.
+    /// What was retained is discarded at that point, so `rewind()` is not possible.
+    overflow: bool,
 }
 
 impl<S> Replay<S> {
@@ -119,18 +134,69 @@ impl<S> Replay<S> {
             src,
             buf: Vec::new(),
             pos: 0,
+            limit: DEFAULT_REPLAY_LIMIT,
+            retain: true,
+            overflow: false,
+        }
+    }
+
+    /// Discard what is retained, because it cannot all be retained.
+    fn discard(&mut self) {
+        self.buf = Vec::new();
+        self.pos = 0;
+        self.overflow = true;
+    }
+
+    /// Change how much can be retained.
+    fn limit(&mut self, limit: usize) {
+        self.limit = limit;
+        if self.buf.len() > limit {
+            self.discard();
         }
     }
 
     /// Go back to the point of the last call to `commit()`.
-    fn rewind(&mut self) {
+    /// This fails if more was read than could be retained.
+    fn rewind(&mut self) -> Res<()> {
+        debug_assert!(self.retain, "rewinding when not retaining");
+        if self.overflow {
+            return Err(Error::LimitExceeded);
+        }
         self.pos = 0;
+        Ok(())
     }
 
     /// Mark everything that has been read as having been fully processed.
     fn commit(&mut self) {
         self.buf.clear();
         self.pos = 0;
+        self.overflow = false;
+    }
+
+    /// Mark everything that has been read as having been fully processed
+    /// and turn retention on or off for what is read next.
+    fn retain(&mut self, retain: bool) {
+        self.commit();
+        self.retain = retain;
+    }
+
+    /// Retain bytes that were read from `src`.
+    fn save(&mut self, data: &[u8]) {
+        if !self.retain || self.overflow {
+            return;
+        }
+        let len = self.buf.len() + data.len();
+        if len > self.limit {
+            self.discard();
+            return;
+        }
+        // Grow the buffer as `Vec` would, but never beyond `limit`.
+        if len > self.buf.capacity() {
+            let target = min(max(len, self.buf.capacity() * 2), self.limit);
+            self.buf.reserve_exact(target - self.buf.len());
+        }
+        self.buf.extend_from_slice(data);
+        self.pos = self.buf.len();
     }
 }
 
@@ -153,8 +219,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Replay<S> {
 
         // ... otherwise, read from the source, retaining what it provides.
         let read = ready!(pin!(&mut this.src).poll_read(cx, buf))?;
-        this.buf.extend_from_slice(&buf[..read]);
-        this.pos = this.buf.len();
+        this.save(&buf[..read]);
         Poll::Ready(Ok(read))
     }
 }
@@ -217,6 +282,9 @@ enum AsyncMessageState {
     Trailer,
     // All done.
     Done,
+    // An attempt to read was abandoned after reading more than could be retained,
+    // so the message cannot be read any further.
+    Failed,
 }
 
 pub struct AsyncMessage<S> {
@@ -225,17 +293,42 @@ pub struct AsyncMessage<S> {
     state: AsyncMessageState,
     // Control data and field sections are read through `Replay`,
     // so that an incomplete read does not lose any of the message.
-    // The body tracks its own progress in `BodyState` and reads `src.src` directly.
+    // The body tracks its own progress in `BodyState`,
+    // so retention is turned off while reading it.
     src: Replay<S>,
 }
 
 unsafe impl<S: Send> Send for AsyncMessage<S> {}
 
+impl<S> AsyncMessage<S> {
+    /// Set the most that is retained while reading control data or a field section.
+    /// The default is [`DEFAULT_REPLAY_LIMIT`].
+    ///
+    /// A message can only be read if the future that reads an item is
+    /// polled to completion, unless the item is smaller than this limit.
+    /// An item that is larger than this limit can still be read in one attempt.
+    /// But if that attempt is abandoned, the next attempt fails with
+    /// [`Error::LimitExceeded`] and the message cannot be read any further.
+    ///
+    /// This limit does not apply to content, which is not retained.
+    pub fn set_replay_limit(&mut self, limit: usize) {
+        self.src.limit(limit);
+    }
+}
+
 impl<S: AsyncRead + Unpin> AsyncMessage<S> {
+    /// Start reading an item over, in case a previous attempt did not finish.
+    /// If that is not possible, the message cannot be read any further.
+    fn rewind(&mut self) -> Res<()> {
+        self.src
+            .rewind()
+            .inspect_err(|_| self.state = AsyncMessageState::Failed)
+    }
+
     async fn next_info(&mut self) -> Res<Option<InformationalResponse>> {
         // A previous attempt to read might not have finished.
         // `self.state` only tracks complete items, so start over on this one.
-        self.src.rewind();
+        self.rewind()?;
         let request = if matches!(self.state, AsyncMessageState::Init) {
             // Read control data ...
             let t = read_varint(&mut self.src).await?.ok_or(Error::Truncated)?;
@@ -278,6 +371,10 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
     /// call `header()` to get the message header.
     pub fn informational(&mut self) -> impl Stream<Item = Res<InformationalResponse>> + '_ {
         unfold(self, |this| async move {
+            if matches!(this.state, AsyncMessageState::Failed) {
+                // The error that caused the failure was already produced.
+                return None;
+            }
             this.next_info().await.transpose().map(|info| (info, this))
         })
     }
@@ -299,9 +396,10 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
 
         if matches!(self.state, AsyncMessageState::Header(_)) {
             let mode = self.mode.unwrap();
-            self.src.rewind();
+            self.rewind()?;
             let hfields = FieldSection::async_read(mode, &mut self.src, true).await?;
-            self.src.commit();
+            // Content is not retained.
+            self.src.retain(false);
 
             let AsyncMessageState::Header(control) = mem::replace(
                 &mut self.state,
@@ -321,6 +419,7 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
 
     fn body_done(&mut self) {
         self.state = AsyncMessageState::Trailer;
+        self.src.retain(true);
     }
 
     /// Read the length of a body chunk.
@@ -330,7 +429,7 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
     /// resulted in a conclusive outcome.
     fn read_body_len(
         cx: &mut Context<'_>,
-        src: &mut S,
+        src: &mut Replay<S>,
         first: bool,
         read: &mut usize,
         buf: &mut [u8; 8],
@@ -402,7 +501,7 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
         // This doesn't use `ReadVarint` or any convenience functions because we
         // need to track the state and we don't want the borrow checker to flip out.
         if let AsyncMessageState::Body(BodyState::ReadLength { buf, read }) = &mut self.state {
-            if let Some(res) = Self::read_body_len(cx, &mut self.src.src, first, read, buf) {
+            if let Some(res) = Self::read_body_len(cx, &mut self.src, first, read, buf) {
                 return res;
             }
             if *read == 8 {
@@ -422,7 +521,7 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
         match &mut self.state {
             AsyncMessageState::Body(BodyState::ReadData { remaining }) => {
                 let amount = min(*remaining, buf.len());
-                let res = pin!(&mut self.src.src).poll_read(cx, &mut buf[..amount]);
+                let res = pin!(&mut self.src).poll_read(cx, &mut buf[..amount]);
                 match res {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(Ok(0)) => poll_error(Error::Truncated),
@@ -467,7 +566,7 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
     /// Never.
     pub async fn trailer(&mut self) -> Res<FieldSection> {
         if matches!(self.state, AsyncMessageState::Trailer) {
-            self.src.rewind();
+            self.rewind()?;
             let trailer =
                 FieldSection::async_read(self.mode.unwrap(), &mut self.src, false).await?;
             self.src.commit();
@@ -843,5 +942,116 @@ mod test {
             let err = pin!(msg.header()).sync_resolve().unwrap_err();
             assert!(matches!(err, Error::Truncated));
         }
+    }
+
+    /// A response with a header field section that is about 40 bytes long.
+    fn large_header() -> Vec<u8> {
+        let mut m = Message::response(StatusCode::OK);
+        m.put_header(b"n", [b'v'; 32]);
+        m.write_content(b"content");
+        let mut buf = Vec::new();
+        m.write_bhttp(Mode::KnownLength, &mut buf).unwrap();
+        buf
+    }
+
+    /// An item that is larger than the replay limit can be read in one attempt.
+    #[test]
+    fn replay_limit_one_attempt() {
+        let buf = large_header();
+        let mut msg = Message::async_read(Dribble::new(&buf[..]));
+        msg.set_replay_limit(16);
+        let hdr = msg.header().now_or_never().expect("not pending").unwrap();
+        assert_eq!(hdr.get(b"n"), Some(&[b'v'; 32][..]));
+        assert_eq!(pin!(msg.body().unwrap()).sync_read_to_end(), b"content");
+        assert!(pin!(msg.trailer()).sync_resolve().unwrap().is_empty());
+    }
+
+    /// An item that fits within the replay limit can be read over multiple attempts.
+    #[test]
+    fn replay_limit_fits() {
+        let buf = large_header();
+        let mut msg = Message::async_read(Stutter::new(Dribble::new(&buf[..])));
+        msg.set_replay_limit(64);
+        let hdr = (0..buf.len() * 2)
+            .find_map(|_| pin!(msg.header()).now_or_never())
+            .unwrap()
+            .unwrap();
+        assert_eq!(hdr.get(b"n"), Some(&[b'v'; 32][..]));
+    }
+
+    /// Abandoning an attempt to read an item that is larger than the replay limit
+    /// causes the message to fail, even after extra attempts.
+    #[test]
+    fn replay_limit_exceeded() {
+        let buf = large_header();
+        let mut msg = Message::async_read(Stutter::new(Dribble::new(&buf[..])));
+        msg.set_replay_limit(16);
+        let err = (0..buf.len() * 2)
+            .find_map(|_| pin!(msg.header()).now_or_never())
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, Error::LimitExceeded));
+        assert!(msg.src.buf.capacity() <= 16);
+
+        // Nothing more can be read.
+        let err = pin!(msg.header()).sync_resolve().unwrap_err();
+        assert!(matches!(err, Error::InvalidState));
+        let info = msg.informational().sync_collect::<Vec<_>>().unwrap();
+        assert!(info.is_empty());
+        assert!(matches!(msg.body(), Err(Error::InvalidState)));
+        let err = pin!(msg.trailer()).sync_resolve().unwrap_err();
+        assert!(matches!(err, Error::InvalidState));
+    }
+
+    /// The informational stream ends after producing a replay limit error.
+    #[test]
+    fn replay_limit_informational() {
+        // A 103 with a field section that is 40 bytes long.
+        let mut src = vec![1, 64, 103, 40, 1, b'n', 37];
+        src.extend_from_slice(&[b'v'; 37]);
+        src.extend_from_slice(&[64, 200, 0]);
+        let mut msg = Message::async_read(Stutter::new(Dribble::new(&src[..])));
+        msg.set_replay_limit(16);
+        // Each attempt drops the stream, which abandons the read in progress.
+        let res = (0..src.len() * 2)
+            .find_map(|_| pin!(msg.informational()).next().now_or_never())
+            .unwrap();
+        assert!(matches!(res, Some(Err(Error::LimitExceeded))));
+        assert!(
+            msg.informational()
+                .sync_collect::<Vec<_>>()
+                .unwrap()
+                .is_empty()
+        );
+
+        // The same message is fine with no reader limit.
+        let mut msg = Message::async_read(Stutter::new(Dribble::new(&src[..])));
+        assert_eq!(
+            msg.informational().sync_collect::<Vec<_>>().unwrap().len(),
+            1
+        );
+        let hdr = pin!(msg.header()).sync_resolve().unwrap();
+        assert_eq!(hdr.control().status(), Some(StatusCode::Ok));
+        assert_eq!(pin!(msg.body().unwrap()).sync_read_to_end(), [] as [u8; 0]);
+        assert!(pin!(msg.trailer()).sync_resolve().unwrap().is_empty());
+    }
+
+    /// Content is not retained.
+    #[test]
+    fn content_not_retained() {
+        const BODY: &[u8] = &[0x5a; 64];
+        let mut m = Message::response(StatusCode::OK);
+        m.write_content(BODY);
+        let mut buf = Vec::new();
+        m.write_bhttp(Mode::IndeterminateLength, &mut buf).unwrap();
+
+        let mut msg = Message::async_read(Stutter::new(Dribble::new(&buf[..])));
+        msg.set_replay_limit(16);
+        pin!(msg.header()).sync_resolve().unwrap();
+        assert_eq!(pin!(msg.body().unwrap()).sync_read_exact(32), &BODY[..32]);
+        assert!(msg.src.buf.is_empty());
+        assert!(!msg.src.overflow);
+        assert_eq!(pin!(msg.body().unwrap()).sync_read_to_end(), &BODY[32..]);
+        assert!(pin!(msg.trailer()).sync_resolve().unwrap().is_empty());
     }
 }
