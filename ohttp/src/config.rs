@@ -1,7 +1,4 @@
-use std::{
-    convert::TryFrom,
-    io::{self, Cursor},
-};
+use std::{convert::TryFrom, io::Cursor};
 
 use byteorder::{NetworkEndian, ReadBytesExt, WriteBytesExt};
 
@@ -372,11 +369,11 @@ mod test {
             // x25519, truncated inside the KEM ID.
             assert!(matches!(trunc(2), Err(Error::Io(_))));
             // ... inside the public key.
-            assert!(matches!(trunc(4), Err(Error::Io(_))));
+            assert!(matches!(trunc(4), Err(Error::Truncated)));
             // ... inside the length of the KDF+AEAD list.
             assert!(matches!(trunc(36), Err(Error::Io(_))));
             // ... inside the KDF+AEAD list.
-            assert!(matches!(trunc(38), Err(Error::Io(_))));
+            assert!(matches!(trunc(38), Err(Error::Truncated)));
         }
 
         // And then with an extra byte at the end.

@@ -799,7 +799,7 @@ mod test {
         invalid.extend_from_slice(&u16::from(Kem::XWing).to_be_bytes());
         assert!(matches!(
             ClientRequest::from_encoded_config_list(&invalid),
-            Err(Error::Io(e)) if e.kind() == ErrorKind::UnexpectedEof
+            Err(Error::Truncated)
         ));
 
         let mut truncated = classical;
