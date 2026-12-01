@@ -17,9 +17,6 @@ pub enum Error {
     #[cfg(feature = "stream")]
     #[error("a stream contained a zero-length chunk that was not the last chunk")]
     EmptyChunk,
-    #[cfg(feature = "stream")]
-    #[error("a stream contained data after the last chunk")]
-    ExtraData,
     #[error("an error was found in the format")]
     Format,
     #[cfg(feature = "rust-hpke")]
@@ -75,7 +72,6 @@ impl Error {
             #[cfg(feature = "nss")]
             Self::Crypto(e) => Self::Crypto(e.clone()),
             Self::EmptyChunk => Self::EmptyChunk,
-            Self::ExtraData => Self::ExtraData,
             Self::Format => Self::Format,
             #[cfg(feature = "rust-hpke")]
             Self::Hpke(e) => Self::Hpke(*e),

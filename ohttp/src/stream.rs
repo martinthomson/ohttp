@@ -537,13 +537,20 @@ impl ChunkReader {
 
             // Allocate now as needed.
             let last = *length == 0;
+            let max = MAX_CHUNK_PLAINTEXT + cipher.alg().n_t();
             if buf.is_empty() {
-                let sz = if last {
-                    MAX_CHUNK_PLAINTEXT + cipher.alg().n_t()
-                } else {
-                    *length
-                };
+                // This is subtle.  On the final chunk, the reading (below)
+                // reads until a poll returns a stream end (i.e., `Ok(0)`).
+                // If `buf` is `max` bytes exactly, we will get `Ok(0)`
+                // when that buffer is filled and we will falsely believe
+                // that the stream is complete, when there could be more data.
+                // So we allocate one byte extra and then check for overflow.
+                let sz = if last { max + 1 } else { *length };
                 buf.resize(sz, 0);
+            }
+            if last && *offset > max {
+                // We can only validate final chunk size after reading.
+                return ioerror(Error::ChunkTooLarge);
             }
 
             match src.as_mut().poll_read(cx, &mut buf[*offset..]) {
@@ -1517,5 +1524,65 @@ mod test {
         assert_eq!(err.kind(), ErrorKind::WriteZero);
         let err = client_request.close().sync_resolve().unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WriteZero);
+    }
+
+    /// Generate a request that contains only a final chunk containing `data`.
+    fn final_chunk_with_data(data: &[u8]) -> (Server, Vec<u8>) {
+        init();
+        let server_config = make_config();
+        let server = Server::new(server_config).unwrap();
+        let encoded_config = server.config().encode().unwrap();
+        let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
+        let (mut request_read, request_write) = Pipe::new();
+        let mut client_request = client.encapsulate_stream(request_write).unwrap();
+
+        // Put the content in the final chunk, which `close()` never does.
+        let mut writer = Pin::new(&mut client_request.writer).project();
+        let mut cx = noop_context();
+        assert!(ChunkWriter::flush(&mut writer, &mut cx).is_ready());
+        ChunkWriter::write_chunk(&mut writer, &mut cx, data, true).unwrap();
+        *writer.closed = true;
+        client_request.close().sync_resolve().unwrap();
+        let enc_request = request_read.sync_read_to_end();
+
+        (server, enc_request)
+    }
+
+    /// A full final chunk is not accepted when followed by additional data.
+    #[test]
+    fn full_final_chunk_plus_overflow() {
+        const CONTENT: &[u8] = &[0u8; MAX_CHUNK_PLAINTEXT];
+        let (server, mut enc_request) = final_chunk_with_data(CONTENT);
+
+        // Decapsulating the final chunk works fine.
+        let mut req = server.clone().decapsulate_stream(&enc_request[..]);
+        assert_eq!(req.sync_read_to_end(), CONTENT);
+
+        // The same message with a single extra byte is rejected, every time it is read.
+        enc_request.push(0);
+        let mut req = server.decapsulate_stream(&enc_request[..]);
+        let mut buf = Vec::new();
+        for _ in 0..2 {
+            let err = req.read_to_end(&mut buf).sync_resolve().unwrap_err();
+            assert!(matches!(
+                err.get_ref().unwrap().downcast_ref().unwrap(),
+                Error::ChunkTooLarge
+            ));
+        }
+    }
+
+    /// An oversized final chunk is rejected.
+    #[test]
+    fn oversized_final_chunk() {
+        const CONTENT: &[u8] = &[0u8; MAX_CHUNK_PLAINTEXT + 1];
+        let (server, enc_request) = final_chunk_with_data(CONTENT);
+
+        let mut req = server.decapsulate_stream(&enc_request[..]);
+        let mut buf = Vec::new();
+        let err = req.read_to_end(&mut buf).sync_resolve().unwrap_err();
+        assert!(matches!(
+            err.get_ref().unwrap().downcast_ref().unwrap(),
+            Error::ChunkTooLarge
+        ));
     }
 }
