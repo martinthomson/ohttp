@@ -40,6 +40,17 @@ pub enum Kem {
 }
 
 impl Kem {
+    pub(crate) fn is_preferred(self, other: Self) -> bool {
+        let rank = |kem| match kem {
+            Self::XWing => 0,
+            Self::X25519Sha256 => 1,
+            Self::P256Sha256 => 2,
+            Self::P384Sha384 => 3,
+            Self::P521Sha512 => 4,
+        };
+        rank(self) < rank(other)
+    }
+
     #[must_use]
     pub fn n_enc(self) -> usize {
         match self {

@@ -58,6 +58,10 @@ pub struct KeyConfig {
 }
 
 impl KeyConfig {
+    pub(crate) fn is_preferred(&self, other: &Self) -> bool {
+        self.kem.is_preferred(other.kem)
+    }
+
     /// Remove unsupported symmetric suites.
     /// Fails if none of the suites are supported.
     fn strip_unsupported(symmetric: &mut Vec<SymmetricSuite>, kem: Kem) -> Res<()> {

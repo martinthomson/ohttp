@@ -114,16 +114,16 @@ impl ClientRequest {
         Self::from_decoded_config(KeyConfig::decode(encoded_config)?)
     }
 
-    /// Reads an encoded list of configurations and constructs a single use client sender
-    /// from the first supported X-Wing configuration, or the first supported configuration
-    /// if the list has no supported X-Wing configuration.
+    /// Constructs a single-use client sender from the highest-priority supported KEM
+    /// in an encoded list. Configurations with the same KEM retain their advertised order.
     /// See `KeyConfig::decode_list` for the structure details.
     pub fn from_encoded_config_list(encoded_config_list: &[u8]) -> Res<Self> {
         let mut preferred: Option<KeyConfig> = None;
         KeyConfig::visit_list(encoded_config_list, |config| {
-            if preferred.as_ref().is_none_or(|current| {
-                current.kem != hpke::Kem::XWing && config.kem == hpke::Kem::XWing
-            }) {
+            if preferred
+                .as_ref()
+                .is_none_or(|current| config.is_preferred(current))
+            {
                 preferred = Some(config);
             }
         })?;
@@ -746,13 +746,38 @@ mod test {
         let classical = KeyConfig::encode_list(&[&first, &second]).unwrap();
         let select = |encoded: &[u8]| {
             let client = ClientRequest::from_encoded_config_list(encoded).unwrap();
-            (client.key_id, client.config.kem())
+            let (request, _) = client.encapsulate(REQUEST).unwrap();
+            let [id, high, low] = request[..3].try_into().unwrap();
+            (id, Kem::try_from(u16::from_be_bytes([high, low])).unwrap())
         };
         assert_eq!(select(&classical), (KEY_ID, KEM));
 
         #[cfg(feature = "rust-hpke")]
         {
+            let [p256, p384, p521] = [
+                (KEY_ID + 4, Kem::P256Sha256),
+                (KEY_ID + 5, Kem::P384Sha384),
+                (KEY_ID + 6, Kem::P521Sha512),
+            ]
+            .map(|(id, kem)| KeyConfig::new(id, kem, SYMMETRIC.to_vec()).unwrap());
+            for [preferred, other] in [[&first, &p256], [&p256, &p384], [&p384, &p521]] {
+                for entries in [[preferred, other], [other, preferred]] {
+                    let wire = KeyConfig::encode_list(&entries).unwrap();
+                    assert_eq!(select(&wire), (preferred.key_id, preferred.kem));
+                }
+            }
+
             let xwing = KeyConfig::new(KEY_ID + 2, Kem::XWing, SYMMETRIC.to_vec()).unwrap();
+            let mut unusable = KeyConfig::encode_list(&[&xwing]).unwrap();
+            let suites_start = unusable.len() - SYMMETRIC.len() * 4;
+            unusable[suites_start..].fill(0);
+            assert!(matches!(
+                ClientRequest::from_encoded_config_list(&unusable),
+                Err(Error::Unsupported)
+            ));
+            unusable.extend_from_slice(&classical);
+            assert_eq!(select(&unusable), (KEY_ID, KEM));
+
             let mut second_xwing = xwing.clone();
             second_xwing.key_id += 1;
             for configs in [
