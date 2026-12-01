@@ -447,13 +447,21 @@ mod test {
     fn decode_unknown_suite() {
         init();
 
-        let mut x25519 = KeyConfig::new(KEY_ID, KEM, Vec::from(SYMMETRIC))
+        let mut config = KeyConfig::new(KEY_ID, KEM, Vec::from(SYMMETRIC))
             .unwrap()
             .encode()
             .unwrap();
         // Replace the first suite with the reserved value of 0x0000.
-        x25519[37..41].fill(0);
-        let config = KeyConfig::decode(&x25519).unwrap();
+        config[37..41].fill(0);
+        let config = KeyConfig::decode(&config).unwrap();
         assert_eq!(config.symmetric, &SYMMETRIC[1..]);
+
+        let mut config = KeyConfig::new(KEY_ID, KEM, vec![SYMMETRIC[0]])
+            .unwrap()
+            .encode()
+            .unwrap();
+        config[37..41].fill(0);
+        let err = KeyConfig::decode(&config).unwrap_err();
+        assert!(matches!(err, Error::Unsupported));
     }
 }
