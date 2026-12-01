@@ -326,13 +326,18 @@ mod nss {
         }
 
         let bindings = builder.generate().expect("unable to generate bindings");
-        let source = bindings.to_string();
-        if base == "nss_p11"
-            && source.contains("pub fn PK11_CreatePrivateKeyFromTemplate(")
-            && source.contains("pub const CKK_NSS_HYBRID_KEM:")
-            && source.contains("pub const CKP_NSS_HYBRID_KEM_MLKEM768_X25519:")
-        {
-            println!("cargo:rustc-cfg=nss_xwing_key_import");
+        let mut source = Vec::new();
+        bindings
+            .write(Box::new(&mut source))
+            .expect("couldn't render bindings");
+        if base == "nss_p11" {
+            let text = std::str::from_utf8(&source).expect("bindings must be UTF-8");
+            if text.contains("pub fn PK11_CreatePrivateKeyFromTemplate(")
+                && text.contains("pub const CKK_NSS_HYBRID_KEM:")
+                && text.contains("pub const CKP_NSS_HYBRID_KEM_MLKEM768_X25519:")
+            {
+                println!("cargo:rustc-cfg=nss_xwing_key_import");
+            }
         }
         fs::write(out, source).expect("couldn't write bindings");
     }
