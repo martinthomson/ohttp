@@ -326,7 +326,7 @@ mod test {
         msg.set_replay_limit(16);
         pin!(msg.header()).sync_resolve().unwrap();
         assert_eq!(pin!(msg.body().unwrap()).sync_read_exact(32), &BODY[..32]);
-        assert!(msg.src.buf.is_empty());
+        assert_eq!(msg.src.buf, [] as [u8; 0]);
         assert!(!msg.src.overflow);
         assert_eq!(pin!(msg.body().unwrap()).sync_read_to_end(), &BODY[32..]);
         assert!(pin!(msg.trailer()).sync_resolve().unwrap().is_empty());
