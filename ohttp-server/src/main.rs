@@ -16,7 +16,10 @@ use ohttp::{
 use rustls::ServerConfig;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use structopt::StructOpt;
-use tokio::net::TcpListener;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpListener,
+};
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_stream::wrappers::TcpListenerStream;
 use warp::Filter;
@@ -196,7 +199,14 @@ async fn tls_connections(
     let tls_config = Arc::new(load_tls_config(&args.certificate, &args.key)?);
     let acceptor = TlsAcceptor::from(tls_config);
     let listener = TcpListener::bind(args.address).await?;
-    Ok(TcpListenerStream::new(listener).filter_map(move |conn| {
+    Ok(negotiate_tls(TcpListenerStream::new(listener), acceptor))
+}
+
+fn negotiate_tls<I: AsyncRead + AsyncWrite + Unpin>(
+    connections: impl Stream<Item = std::io::Result<I>>,
+    acceptor: TlsAcceptor,
+) -> impl Stream<Item = std::io::Result<TlsStream<I>>> {
+    connections.filter_map(move |conn| {
         let acceptor = acceptor.clone();
         async move {
             match conn {
@@ -222,7 +232,7 @@ async fn tls_connections(
                 Err(error) => Some(Err(error)),
             }
         }
-    }))
+    })
 }
 
 #[tokio::main]
