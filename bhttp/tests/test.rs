@@ -482,3 +482,74 @@ fn trailers_to_http() {
         b"HTTP/1.1 200 Reason\r\ntransfer-encoding: chunked\r\n\r\n0\r\ntrailer: text\r\n\r\n"
     );
 }
+
+/// Section 3.6 of RFC 9292 makes a message with any of these field lines invalid.
+#[test]
+fn invalid_fields() {
+    const INVALID: &[(&[u8], &[u8])] = &[
+        (b" ", b"value"),
+        (b"na me", b"value"),
+        (b"na\r\nme", b"value"),
+        (b"na(me", b"value"),
+        (b"na\xffme", b"value"),
+        (b"na:me", b"value"),
+        (b":", b"value"),
+        (b":status", b"500"),
+        (b"name", b"va\r\nlue"),
+        (b"name", b"va\0lue"),
+        (b"name", b" value"),
+        (b"name", b"value\t"),
+    ];
+
+    fn read(name: &[u8], value: &[u8], mode: Mode) -> Result<Message, Error> {
+        let mut m = Message::response(StatusCode::OK);
+        m.put_header(name, value);
+        let mut buf = Vec::new();
+        m.write_bhttp(mode, &mut buf).unwrap();
+        Message::read_bhttp(&mut Cursor::new(&buf[..]))
+    }
+
+    for mode in [Mode::KnownLength, Mode::IndeterminateLength] {
+        for (name, value) in INVALID {
+            let e = read(name, value, mode).unwrap_err();
+            assert!(matches!(e, Error::InvalidField));
+        }
+        for name in [&b":protocol"[..], b"Name"] {
+            let m = read(name, b"a value", mode).unwrap();
+            assert_eq!(m.header().get(name), Some(&b"a value"[..]));
+        }
+    }
+}
+
+// A pseudo-field following a regular field is not allowed.
+#[test]
+fn invalid_pseudo_field() {
+    const INVALID_PSEUDO: &[u8] = &[
+        0x03, 0x40, 0xc8, 0x01, 0x6e, 0x01, 0x76, 0x02, 0x3a, 0x61, 0x01, 0x78, 0x00, 0x00,
+    ];
+    let err = Message::read_bhttp(&mut Cursor::new(INVALID_PSEUDO)).unwrap_err();
+    assert!(matches!(err, Error::InvalidField));
+}
+
+/// Trailers can't include even valid pseudo-headers.
+#[test]
+fn pseudo_header_trailer() {
+    const PSEUDO_TRAILER: &[u8] = &[
+        0x03, 0x40, 0xc8, 0x01, 0x6e, 0x01, 0x76, 0x00, 0x00, 0x02, 0x3a, 0x61, 0x01, 0x78, 0x00,
+    ];
+
+    let err = Message::read_bhttp(&mut Cursor::new(PSEUDO_TRAILER)).unwrap_err();
+    assert!(matches!(err, Error::InvalidField));
+}
+
+/// Merging an empty cookie does not leave a value that ends in whitespace.
+#[test]
+fn empty_cookie() {
+    const REQUEST: &[u8] = &[
+        0x02, 0x03, 0x47, 0x45, 0x54, 0x05, 0x68, 0x74, 0x74, 0x70, 0x73, 0x00, 0x01, 0x2f, 0x06,
+        0x63, 0x6f, 0x6f, 0x6b, 0x69, 0x65, 0x01, 0x61, 0x06, 0x63, 0x6f, 0x6f, 0x6b, 0x69, 0x65,
+        0x00, 0x00, 0x00, 0x00,
+    ];
+    let m = Message::read_bhttp(&mut Cursor::new(REQUEST)).unwrap();
+    assert_eq!(m.header().get(b"cookie"), Some(&b"a"[..]));
+}

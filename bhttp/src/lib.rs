@@ -20,10 +20,12 @@ pub mod stream;
 
 pub use err::Error;
 use err::Res;
+use parse::{COLON, COMMA, index_of, trim_ows};
 #[cfg(feature = "http")]
-use parse::{COLON, CR, SEMICOLON, SLASH, SP, downcase, is_ows, read_line, split_at};
-use parse::{COMMA, index_of, trim_ows};
+use parse::{CR, SEMICOLON, SLASH, SP, downcase, is_ows, read_line, split_at};
 use rw::{read_varint, read_vec, write_len, write_varint, write_vec};
+
+use crate::parse::{is_valid_name, is_valid_value};
 
 #[cfg(feature = "http")]
 const CONTENT_LENGTH: &[u8] = b"content-length";
@@ -354,6 +356,7 @@ impl FieldSection {
         R: ReadSeek + ?Sized,
     {
         let r = r.borrow_mut();
+        let mut allow_pseudo = true;
         let mut fields = Vec::new();
         let mut cookie_index: Option<usize> = None;
         loop {
@@ -365,10 +368,18 @@ impl FieldSection {
                     return Err(Error::Truncated);
                 }
                 let mut v = read_vec(r)?.ok_or(Error::Truncated)?;
+                if !is_valid_name(&n, allow_pseudo) || !is_valid_value(&v) {
+                    return Err(Error::InvalidField);
+                }
+                if n[0] != COLON {
+                    allow_pseudo = false;
+                }
                 if n == COOKIE {
                     if let Some(i) = &cookie_index {
-                        fields[*i].value.extend_from_slice(b"; ");
-                        fields[*i].value.append(&mut v);
+                        if !v.is_empty() {
+                            fields[*i].value.extend_from_slice(b"; ");
+                            fields[*i].value.append(&mut v);
+                        }
                         continue;
                     }
                     cookie_index = Some(fields.len());
@@ -1058,6 +1069,9 @@ impl Message {
         }
 
         let trailer = FieldSection::read_bhttp(mode, r)?;
+        if trailer.fields().first().is_some_and(|f| f.name[0] == COLON) {
+            return Err(Error::InvalidField);
+        }
 
         Ok(Self {
             informational,

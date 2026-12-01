@@ -14,6 +14,7 @@ use futures::{AsyncRead, Stream, TryStreamExt, stream::unfold};
 use crate::{
     COOKIE, ControlData, Error, Field, FieldSection, Header, InformationalResponse, Message, Mode,
     err::Res,
+    parse::{COLON, is_valid_name, is_valid_value},
     stream::{int::read_varint, vec::read_vec},
 };
 mod int;
@@ -45,11 +46,15 @@ impl AsyncReadControlData for ControlData {
 }
 
 trait AsyncReadFieldSection: Sized {
-    async fn async_read<S: AsyncRead + Unpin>(mode: Mode, src: S) -> Res<Self>;
+    async fn async_read<S: AsyncRead + Unpin>(mode: Mode, src: S, allow_pseudo: bool) -> Res<Self>;
 }
 
 impl AsyncReadFieldSection for FieldSection {
-    async fn async_read<S: AsyncRead + Unpin>(mode: Mode, mut src: S) -> Res<Self> {
+    async fn async_read<S: AsyncRead + Unpin>(
+        mode: Mode,
+        mut src: S,
+        mut allow_pseudo: bool,
+    ) -> Res<Self> {
         let fields = if mode == Mode::KnownLength {
             // Known-length fields can just be read into a buffer.
             if let Some(buf) = read_vec(&mut src).await? {
@@ -67,10 +72,18 @@ impl AsyncReadFieldSection for FieldSection {
                         break fields;
                     }
                     let mut v = read_vec(&mut src).await?.ok_or(Error::Truncated)?;
+                    if !is_valid_name(&n, allow_pseudo) || !is_valid_value(&v) {
+                        return Err(Error::InvalidField);
+                    }
+                    if n[0] != COLON {
+                        allow_pseudo = false;
+                    }
                     if n == COOKIE {
                         if let Some(i) = &cookie_index {
-                            fields[*i].value.extend_from_slice(b"; ");
-                            fields[*i].value.append(&mut v);
+                            if !v.is_empty() {
+                                fields[*i].value.extend_from_slice(b"; ");
+                                fields[*i].value.append(&mut v);
+                            }
                             continue;
                         }
                         cookie_index = Some(fields.len());
@@ -176,7 +189,7 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
         let control = ControlData::async_read(request, &mut self.src).await?;
         if let Some(status) = control.informational() {
             let mode = self.mode.unwrap();
-            let fields = FieldSection::async_read(mode, &mut self.src).await?;
+            let fields = FieldSection::async_read(mode, &mut self.src, true).await?;
             Ok(Some(InformationalResponse::new(status, fields)))
         } else {
             self.state = AsyncMessageState::Header(control);
@@ -218,7 +231,7 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
 
         if matches!(self.state, AsyncMessageState::Header(_)) {
             let mode = self.mode.unwrap();
-            let hfields = FieldSection::async_read(mode, &mut self.src).await?;
+            let hfields = FieldSection::async_read(mode, &mut self.src, true).await?;
 
             let AsyncMessageState::Header(control) = mem::replace(
                 &mut self.state,
@@ -384,7 +397,8 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
     /// Never.
     pub async fn trailer(&mut self) -> Res<FieldSection> {
         if matches!(self.state, AsyncMessageState::Trailer) {
-            let trailer = FieldSection::async_read(self.mode.unwrap(), &mut self.src).await?;
+            let trailer =
+                FieldSection::async_read(self.mode.unwrap(), &mut self.src, false).await?;
             self.state = AsyncMessageState::Done;
             Ok(trailer)
         } else {
@@ -454,6 +468,45 @@ mod test {
         let hdr = pin!(msg.header()).sync_resolve().unwrap();
         assert_eq!(hdr.control().status().unwrap().code(), 200);
         assert!(hdr.is_empty());
+    }
+
+    #[test]
+    fn invalid_field() {
+        const INVALID: &[&[u8]] = &[
+            // A name of " "
+            &[0x03, 0x40, 0xc8, 0x01, 0x20, 0x01, 0x76, 0x00, 0x00],
+            // A value of "\n"
+            &[0x03, 0x40, 0xc8, 0x01, 0x6e, 0x01, 0x0a, 0x00, 0x00],
+            // A pseudo-field following a regular field.
+            &[
+                0x03, 0x40, 0xc8, 0x01, 0x6e, 0x01, 0x76, 0x02, 0x3a, 0x61, 0x01, 0x78, 0x00, 0x00,
+            ],
+        ];
+        // A pseudo-field in a trailer.
+
+        for mut buf in INVALID.iter().copied() {
+            let mut msg = Message::async_read(&mut buf);
+            let err = pin!(msg.header()).sync_resolve().unwrap_err();
+            assert!(matches!(err, Error::InvalidField));
+        }
+    }
+
+    /// Trailers can't include even valid pseudo-headers.
+    #[test]
+    fn pseudo_header_trailer() {
+        const PSEUDO_TRAILER: &[u8] = &[
+            0x03, 0x40, 0xc8, 0x01, 0x6e, 0x01, 0x76, 0x00, 0x00, 0x02, 0x3a, 0x61, 0x01, 0x78,
+            0x00,
+        ];
+
+        let mut buf = PSEUDO_TRAILER;
+        let mut msg = Message::async_read(&mut buf);
+        let hdr = pin!(msg.header()).sync_resolve().unwrap();
+        assert_eq!(hdr.control().status(), Some(StatusCode::OK));
+        let body = pin!(msg.body().unwrap()).sync_read_to_end();
+        assert_eq!(body, [] as [u8; 0]);
+        let err = pin!(msg.trailer()).sync_resolve().unwrap_err();
+        assert!(matches!(err, Error::InvalidField));
     }
 
     #[test]
