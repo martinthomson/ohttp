@@ -26,9 +26,15 @@ type Res<T> = Result<T, Box<dyn std::error::Error>>;
 fn load_tls_config(cert_path: &Path, key_path: &Path) -> Res<ServerConfig> {
     let certs = CertificateDer::pem_file_iter(cert_path)?.collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_file(key_path)?;
-    Ok(ServerConfig::builder()
+    Ok(tls_config_builder()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?)
+}
+
+fn tls_config_builder()
+-> Result<rustls::ConfigBuilder<ServerConfig, rustls::WantsVerifier>, rustls::Error> {
+    ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
 }
 
 #[derive(Debug, StructOpt)]
