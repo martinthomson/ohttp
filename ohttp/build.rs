@@ -326,9 +326,20 @@ mod nss {
         }
 
         let bindings = builder.generate().expect("unable to generate bindings");
+        let mut source = Vec::new();
         bindings
-            .write_to_file(out)
-            .expect("couldn't write bindings");
+            .write(Box::new(&mut source))
+            .expect("couldn't render bindings");
+        if base == "nss_p11" {
+            let text = std::str::from_utf8(&source).expect("bindings must be UTF-8");
+            if text.contains("pub fn PK11_CreatePrivateKeyFromTemplate(")
+                && text.contains("pub const CKK_NSS_HYBRID_KEM:")
+                && text.contains("pub const CKP_NSS_HYBRID_KEM_MLKEM768_X25519:")
+            {
+                println!("cargo:rustc-cfg=nss_xwing_key_import");
+            }
+        }
+        fs::write(out, source).expect("couldn't write bindings");
     }
 
     fn build_nss(nss: &Path) -> Vec<String> {
@@ -367,6 +378,8 @@ mod nss {
     }
 
     fn pkg_config() -> Vec<String> {
+        println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
+        println!("cargo:rerun-if-env-changed=PKG_CONFIG_LIBDIR");
         let modversion = Command::new("pkg-config")
             .args(["--modversion", "nss"])
             .output()
@@ -556,6 +569,7 @@ mod nss {
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(nss_xwing_key_import)");
     #[cfg(feature = "nss")]
     nss::build();
 }

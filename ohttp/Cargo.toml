@@ -53,4 +53,5 @@ features = ["runtime"]
 
 [dev-dependencies]
 env_logger = {version = "0.10", default-features = false}
+hex = "0.4"
 sync-async = {path = "../sync-async"}

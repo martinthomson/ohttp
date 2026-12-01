@@ -130,15 +130,13 @@ impl KeyData for PublicKey {
 
     // Get the HPKE serialization of the public key.
     fn key_data(&self) -> Res<Vec<u8>> {
-        let mut buf = vec![0; 100];
         let mut len: c_uint = 0;
         secstatus_to_res(unsafe {
-            sys::PK11_HPKE_Serialize(
-                self.ptr(),
-                buf.as_mut_ptr(),
-                &raw mut len,
-                c_uint::try_from(buf.len()).unwrap(),
-            )
+            sys::PK11_HPKE_Serialize(self.ptr(), null_mut(), &raw mut len, 0)
+        })?;
+        let mut buf = vec![0; usize::try_from(len).unwrap()];
+        secstatus_to_res(unsafe {
+            sys::PK11_HPKE_Serialize(self.ptr(), buf.as_mut_ptr(), &raw mut len, len)
         })?;
         buf.truncate(usize::try_from(len).unwrap());
         Ok(buf)
