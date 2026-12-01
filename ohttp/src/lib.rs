@@ -111,8 +111,7 @@ impl ClientRequest {
     /// Reads an encoded configuration and constructs a single use client sender.
     /// See `KeyConfig::decode` for the structure details.
     pub fn from_encoded_config(encoded_config: &[u8]) -> Res<Self> {
-        let mut config = KeyConfig::decode(encoded_config)?;
-        Self::from_config(&mut config)
+        Self::from_decoded_config(KeyConfig::decode(encoded_config)?)
     }
 
     /// Reads an encoded list of configurations and constructs a single use client sender
@@ -120,16 +119,23 @@ impl ClientRequest {
     /// if the list has no supported X-Wing configuration.
     /// See `KeyConfig::decode_list` for the structure details.
     pub fn from_encoded_config_list(encoded_config_list: &[u8]) -> Res<Self> {
-        let configs = KeyConfig::decode_list(encoded_config_list)?;
-        let preferred = configs
-            .iter()
-            .position(|config| config.kem == hpke::Kem::XWing)
-            .unwrap_or(0);
-        if let Some(mut config) = configs.into_iter().nth(preferred) {
-            Self::from_config(&mut config)
-        } else {
-            Err(Error::Unsupported)
-        }
+        let mut preferred: Option<KeyConfig> = None;
+        KeyConfig::visit_list(encoded_config_list, |config| {
+            if preferred.as_ref().is_none_or(|current| {
+                current.kem != hpke::Kem::XWing && config.kem == hpke::Kem::XWing
+            }) {
+                preferred = Some(config);
+            }
+        })?;
+        Self::from_decoded_config(preferred.ok_or(Error::Unsupported)?)
+    }
+
+    fn from_decoded_config(config: KeyConfig) -> Res<Self> {
+        Ok(Self {
+            key_id: config.key_id,
+            config: config.select(config.symmetric[0])?,
+            pk: config.pk,
+        })
     }
 
     /// Encapsulate a request.  This consumes this object.
@@ -753,8 +759,13 @@ mod test {
                 [&first, &xwing, &second_xwing],
                 [&xwing, &first, &second_xwing],
             ] {
-                let list = KeyConfig::encode_list(&configs).unwrap();
+                let mut list = KeyConfig::encode_list(&configs).unwrap();
                 assert_eq!(select(&list), (xwing.key_id, Kem::XWing));
+                list.extend_from_slice(&[0, 1]);
+                assert!(matches!(
+                    ClientRequest::from_encoded_config_list(&list),
+                    Err(Error::Truncated)
+                ));
             }
         }
 
