@@ -184,25 +184,6 @@ impl Server {
         &self.config
     }
 
-    fn decode_request_header(&self, r: &mut Cursor<&[u8]>, label: &[u8]) -> Res<(HpkeR, Vec<u8>)> {
-        let config = self.config.decode_hpke_config(r)?;
-        let info = build_info(label, self.config.key_id, config)?;
-
-        let mut enc = vec![0; config.kem().n_enc()];
-        r.read_exact(&mut enc)?;
-
-        Ok((
-            HpkeR::new(
-                config,
-                &self.config.pk,
-                self.config.sk.as_ref().unwrap(),
-                &enc,
-                &info,
-            )?,
-            enc,
-        ))
-    }
-
     /// Remove encapsulation on a request.
     /// # Panics
     /// Not as a consequence of this code, but Rust won't know that for sure.
@@ -210,8 +191,26 @@ impl Server {
         if enc_request.len() <= REQUEST_HEADER_LEN {
             return Err(Error::Truncated);
         }
-        let mut r = Cursor::new(enc_request);
-        let (mut hpke, enc) = self.decode_request_header(&mut r, INFO_REQUEST)?;
+        let r = &mut Cursor::new(enc_request);
+        let label = INFO_REQUEST;
+        let (mut hpke, enc) = {
+            let config = self.config.decode_hpke_config(r)?;
+            let info = build_info(label, self.config.key_id, config)?;
+
+            let mut enc = vec![0; config.kem().n_enc()];
+            r.read_exact(&mut enc)?;
+
+            (
+                HpkeR::new(
+                    config,
+                    &self.config.pk,
+                    self.config.sk.as_ref().unwrap(),
+                    &enc,
+                    &info,
+                )?,
+                enc,
+            )
+        };
 
         let request = hpke.open(&[], &enc_request[usize::try_from(r.position())?..])?;
         Ok((request, ServerResponse::new(&hpke, &enc)?))
