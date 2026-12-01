@@ -173,9 +173,10 @@ impl Decrypt for Aead {
     fn open(&mut self, aad: &[u8], ct: &[u8]) -> Res<Vec<u8>> {
         assert_eq!(self.mode, Mode::Decrypt);
         // Note: NSS doesn't do any nonce generation for decryption, which is CRAZY.
-        let counter = self.decrypt_counter;
+        // As in HPKE, only a successful open uses up a sequence number.
+        let pt = self.open_seq(aad, self.decrypt_counter, ct)?;
         self.decrypt_counter += 1;
-        self.open_seq(aad, counter, ct)
+        Ok(pt)
     }
 
     fn alg(&self) -> AeadId {
