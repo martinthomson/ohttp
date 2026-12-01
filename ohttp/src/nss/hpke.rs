@@ -266,12 +266,22 @@ impl Deref for HpkeR {
     }
 }
 
+/// The OID of the curve used by a KEM, for those KEMs where NSS can generate keys.
+fn curve_oid(kem: Kem) -> Res<sys::SECOidTag::Type> {
+    match kem {
+        Kem::X25519Sha256 => Ok(sys::SECOidTag::SEC_OID_CURVE25519),
+        Kem::P256Sha256 => Ok(sys::SECOidTag::SEC_OID_ANSIX962_EC_PRIME256V1),
+        Kem::P384Sha384 => Ok(sys::SECOidTag::SEC_OID_SECG_EC_SECP384R1),
+        Kem::P521Sha512 | Kem::XWing => Err(crate::Error::Unsupported),
+    }
+}
+
 /// Generate a key pair for the identified KEM.
 pub fn generate_key_pair(kem: Kem) -> Res<(PrivateKey, PublicKey)> {
-    assert_eq!(kem, Kem::X25519Sha256);
+    let curve = curve_oid(kem)?;
     let slot = Slot::internal()?;
 
-    let oid_data = unsafe { sys::SECOID_FindOIDByTag(sys::SECOidTag::SEC_OID_CURVE25519) };
+    let oid_data = unsafe { sys::SECOID_FindOIDByTag(curve) };
     let oid = unsafe { oid_data.as_ref() }.ok_or_else(Error::internal)?;
     let oid_slc =
         unsafe { std::slice::from_raw_parts(oid.oid.data, usize::try_from(oid.oid.len).unwrap()) };

@@ -500,25 +500,31 @@ mod test {
         (Server::new(server_config).unwrap(), client)
     }
 
-    #[test]
-    fn request_response() {
+    /// Run a full request/response round trip using the given KEM.
+    /// Does nothing if the backend doesn't support that KEM.
+    fn request_response_kem(kem: Kem) {
         init();
 
-        let server_config = make_config();
+        if !HpkeConfig::new(kem, Kdf::HkdfSha256, Aead::Aes128Gcm).supported() {
+            trace!("{kem:?} not supported, skipping");
+            return;
+        }
+
+        let server_config = KeyConfig::new(KEY_ID, kem, Vec::from(SYMMETRIC)).unwrap();
         let server = Server::new(server_config).unwrap();
         let encoded_config = server.config().encode().unwrap();
-        trace!("Config: {}", Hex(&encoded_config));
+        trace!("{kem:?} Config: {}", Hex(&encoded_config));
 
         let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
         let (enc_request, client_response) = client.encapsulate(REQUEST).unwrap();
         trace!("Request: {}", Hex(REQUEST));
-        trace!("Encapsulated Request: {}", Hex(&enc_request));
+        trace!("{kem:?} Encapsulated Request: {}", Hex(&enc_request));
 
         let (request, server_response) = server.decapsulate(&enc_request).unwrap();
         assert_eq!(&request[..], REQUEST);
 
         let enc_response = server_response.encapsulate(RESPONSE).unwrap();
-        trace!("Encapsulated Response: {}", Hex(&enc_response));
+        trace!("{kem:?} Encapsulated Response: {}", Hex(&enc_response));
 
         let response = client_response.decapsulate(&enc_response).unwrap();
         assert_eq!(&response[..], RESPONSE);
@@ -526,111 +532,28 @@ mod test {
     }
 
     #[test]
-    // NSS reports that it supports this KEM, but can't generate keys for it.
-    #[cfg_attr(feature = "nss", should_panic(expected = "X25519Sha256"))]
-    fn request_response_p256() {
-        init();
-
-        // P-256 HPKE may not be supported by all backends (e.g., NSS lacks P-256 HPKE).
-        if !super::HpkeConfig::new(Kem::P256Sha256, Kdf::HkdfSha256, Aead::Aes128Gcm).supported() {
-            return;
-        }
-
-        let server_config = KeyConfig::new(KEY_ID, Kem::P256Sha256, Vec::from(SYMMETRIC)).unwrap();
-        let server = Server::new(server_config).unwrap();
-        let encoded_config = server.config().encode().unwrap();
-        trace!("P256 Config: {}", Hex(&encoded_config));
-
-        let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
-        let (enc_request, client_response) = client.encapsulate(REQUEST).unwrap();
-        trace!("P256 Encapsulated Request: {}", Hex(&enc_request));
-
-        let (request, server_response) = server.decapsulate(&enc_request).unwrap();
-        assert_eq!(&request[..], REQUEST);
-
-        let enc_response = server_response.encapsulate(RESPONSE).unwrap();
-        let response = client_response.decapsulate(&enc_response).unwrap();
-        assert_eq!(&response[..], RESPONSE);
+    fn request_response() {
+        request_response_kem(KEM);
     }
 
     #[test]
-    // NSS reports that it supports this KEM, but can't generate keys for it.
-    #[cfg_attr(feature = "nss", should_panic(expected = "X25519Sha256"))]
+    fn request_response_p256() {
+        request_response_kem(Kem::P256Sha256);
+    }
+
+    #[test]
     fn request_response_p384() {
-        init();
-
-        // P-384 HPKE is only available with the rust-hpke backend.
-        if !super::HpkeConfig::new(Kem::P384Sha384, Kdf::HkdfSha256, Aead::Aes128Gcm).supported() {
-            return;
-        }
-
-        let server_config = KeyConfig::new(KEY_ID, Kem::P384Sha384, Vec::from(SYMMETRIC)).unwrap();
-        let server = Server::new(server_config).unwrap();
-        let encoded_config = server.config().encode().unwrap();
-        trace!("P384 Config: {}", Hex(&encoded_config));
-
-        let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
-        let (enc_request, client_response) = client.encapsulate(REQUEST).unwrap();
-        trace!("P384 Encapsulated Request: {}", Hex(&enc_request));
-
-        let (request, server_response) = server.decapsulate(&enc_request).unwrap();
-        assert_eq!(&request[..], REQUEST);
-
-        let enc_response = server_response.encapsulate(RESPONSE).unwrap();
-        let response = client_response.decapsulate(&enc_response).unwrap();
-        assert_eq!(&response[..], RESPONSE);
+        request_response_kem(Kem::P384Sha384);
     }
 
     #[test]
     fn request_response_p521() {
-        init();
-
-        // P-521 HPKE is only available with the rust-hpke backend.
-        if !super::HpkeConfig::new(Kem::P521Sha512, Kdf::HkdfSha256, Aead::Aes128Gcm).supported() {
-            return;
-        }
-
-        let server_config = KeyConfig::new(KEY_ID, Kem::P521Sha512, Vec::from(SYMMETRIC)).unwrap();
-        let server = Server::new(server_config).unwrap();
-        let encoded_config = server.config().encode().unwrap();
-        trace!("P521 Config: {}", Hex(&encoded_config));
-
-        let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
-        let (enc_request, client_response) = client.encapsulate(REQUEST).unwrap();
-        trace!("P521 Encapsulated Request: {}", Hex(&enc_request));
-
-        let (request, server_response) = server.decapsulate(&enc_request).unwrap();
-        assert_eq!(&request[..], REQUEST);
-
-        let enc_response = server_response.encapsulate(RESPONSE).unwrap();
-        let response = client_response.decapsulate(&enc_response).unwrap();
-        assert_eq!(&response[..], RESPONSE);
+        request_response_kem(Kem::P521Sha512);
     }
 
     #[test]
     fn request_response_xwing() {
-        init();
-
-        // X-Wing HPKE is only available with the rust-hpke backend.
-        if !super::HpkeConfig::new(Kem::XWing, Kdf::HkdfSha256, Aead::Aes128Gcm).supported() {
-            return;
-        }
-
-        let server_config = KeyConfig::new(KEY_ID, Kem::XWing, Vec::from(SYMMETRIC)).unwrap();
-        let server = Server::new(server_config).unwrap();
-        let encoded_config = server.config().encode().unwrap();
-        trace!("X-Wing Config: {}", Hex(&encoded_config));
-
-        let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
-        let (enc_request, client_response) = client.encapsulate(REQUEST).unwrap();
-        trace!("X-Wing Encapsulated Request: {}", Hex(&enc_request));
-
-        let (request, server_response) = server.decapsulate(&enc_request).unwrap();
-        assert_eq!(&request[..], REQUEST);
-
-        let enc_response = server_response.encapsulate(RESPONSE).unwrap();
-        let response = client_response.decapsulate(&enc_response).unwrap();
-        assert_eq!(&response[..], RESPONSE);
+        request_response_kem(Kem::XWing);
     }
 
     #[test]
