@@ -1,14 +1,15 @@
 #![deny(warnings, clippy::pedantic)]
 
 use std::{
-    io::Cursor,
+    io::{self, Cursor},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use bhttp::{Message, Mode, StatusCode};
-use futures_util::stream::{Stream, StreamExt};
+use futures_util::stream::{self, FuturesUnordered, Stream, StreamExt};
 use ohttp::{
     KeyConfig, Server as OhttpServer, SymmetricSuite,
     hpke::{Aead, Kdf, Kem},
@@ -19,10 +20,15 @@ use structopt::StructOpt;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpListener,
+    task::yield_now,
+    time::timeout,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_stream::wrappers::TcpListenerStream;
 use warp::Filter;
+
+const MAX_PENDING_HANDSHAKES: usize = 64;
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 type GatewayKeys = Mutex<Vec<OhttpServer>>;
@@ -199,40 +205,62 @@ async fn tls_connections(
     let tls_config = Arc::new(load_tls_config(&args.certificate, &args.key)?);
     let acceptor = TlsAcceptor::from(tls_config);
     let listener = TcpListener::bind(args.address).await?;
-    Ok(negotiate_tls(TcpListenerStream::new(listener), acceptor))
+    Ok(negotiate_tls(
+        TcpListenerStream::new(listener),
+        acceptor,
+        TLS_HANDSHAKE_TIMEOUT,
+    ))
 }
 
 fn negotiate_tls<I: AsyncRead + AsyncWrite + Unpin>(
-    connections: impl Stream<Item = std::io::Result<I>>,
+    connections: impl Stream<Item = io::Result<I>>,
     acceptor: TlsAcceptor,
-) -> impl Stream<Item = std::io::Result<TlsStream<I>>> {
-    connections.filter_map(move |conn| {
-        let acceptor = acceptor.clone();
-        async move {
-            match conn {
-                Ok(stream) => match acceptor.accept(stream).await {
-                    Ok(tls) => Some(Ok(tls)),
-                    Err(e) => {
-                        eprintln!("TLS handshake failed: {e}");
-                        None
+    deadline: Duration,
+) -> impl Stream<Item = io::Result<TlsStream<I>>> {
+    let state = (
+        Some(Box::pin(connections)),
+        acceptor,
+        FuturesUnordered::new(),
+        None,
+    );
+    stream::unfold(
+        state,
+        move |(mut incoming, acceptor, mut pending, mut accept_error)| async move {
+            let item = loop {
+                let accepting = incoming.is_some() && pending.len() < MAX_PENDING_HANDSHAKES;
+                tokio::select! {
+                    biased;
+                    Some(result) = pending.next(), if !pending.is_empty() => {
+                        match result {
+                            Ok(Ok(stream)) => break Ok(stream),
+                            Ok(Err(error)) => log::debug!("TLS handshake failed: {error}"),
+                            Err(_) => log::debug!("TLS handshake timed out"),
+                        }
                     }
-                },
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::ConnectionAborted
-                            | std::io::ErrorKind::ConnectionRefused
-                            | std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    tokio::task::yield_now().await;
-                    None
+                    connection = async { incoming.as_mut()?.next().await }, if accepting => {
+                        match connection {
+                            Some(Ok(stream)) => pending.push(timeout(deadline, acceptor.accept(stream))),
+                            Some(Err(error)) if matches!(
+                                error.kind(),
+                                io::ErrorKind::ConnectionAborted
+                                    | io::ErrorKind::ConnectionRefused
+                                    | io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::Interrupted
+                            ) => yield_now().await,
+                            Some(Err(error)) => {
+                                // Hyper stops serving on an accept error. Drain accepted sockets first.
+                                incoming = None;
+                                accept_error = Some(error);
+                            }
+                            None => incoming = None,
+                        }
+                    }
+                    else => break Err(accept_error.take()?),
                 }
-                Err(error) => Some(Err(error)),
-            }
-        }
-    })
+            };
+            Some((item, (incoming, acceptor, pending, accept_error)))
+        },
+    )
 }
 
 #[tokio::main]
@@ -253,11 +281,21 @@ async fn main() -> Res<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::Cell, io, sync::Arc, time::Duration};
+
+    use futures_util::{StreamExt, pin_mut, stream};
     use ohttp::ClientRequest;
+    use rustls::server::ResolvesServerCertUsingSni;
+    use tokio::{
+        io::{AsyncReadExt, duplex},
+        sync::{Notify, oneshot},
+        time::timeout,
+    };
+    use tokio_rustls::TlsAcceptor;
 
     use super::{
-        Args, Cursor, Kem, KeyConfig, Message, Mode, OhttpServer, StatusCode, StructOpt,
-        gateway_filter, new_server,
+        Args, Cursor, Kem, KeyConfig, MAX_PENDING_HANDSHAKES, Message, Mode, OhttpServer,
+        StatusCode, StructOpt, gateway_filter, negotiate_tls, new_server, tls_config_builder,
     };
 
     #[test]
@@ -373,5 +411,167 @@ mod tests {
             super::write_target_reply(&wire, super::Mode::KnownLength),
             Err(bhttp::Error::ExpectedRequest)
         ));
+    }
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn test_acceptor() -> TlsAcceptor {
+        let config = tls_config_builder()
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(ResolvesServerCertUsingSni::new()));
+        TlsAcceptor::from(Arc::new(config))
+    }
+
+    #[tokio::test]
+    async fn handshake_completes_while_earlier_peer_stalls() {
+        use std::{sync::Arc, time::Duration};
+
+        use futures_util::{StreamExt, pin_mut, stream};
+        use rustls::{
+            ClientConfig, RootCertStore,
+            pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
+        };
+        use tokio::{io::duplex, time::timeout};
+        use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+        use super::{negotiate_tls, tls_config_builder};
+
+        // These credentials are public fixtures for the in-memory handshake.
+        let pem = include_bytes!("../testdata/localhost-test.pem");
+        let cert = CertificateDer::from_pem_slice(pem).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(pem).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(
+            tls_config_builder()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .unwrap(),
+        ));
+        let connector = TlsConnector::from(Arc::new(
+            ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        ));
+
+        let (stalled, _stalled_peer) = duplex(64);
+        let (ready, peer) = duplex(16 * 1024);
+        let incoming = negotiate_tls(
+            stream::iter([Ok(stalled), Ok(ready)]).chain(stream::pending()),
+            acceptor,
+            Duration::from_secs(60),
+        );
+        pin_mut!(incoming);
+        let connect = connector.connect(ServerName::try_from("localhost").unwrap(), peer);
+        let (server, client) = timeout(Duration::from_secs(5), async {
+            tokio::join!(incoming.next(), connect)
+        })
+        .await
+        .unwrap();
+        assert!(server.unwrap().is_ok());
+        assert!(client.is_ok());
+    }
+
+    #[tokio::test]
+    async fn stalled_handshake_expires_while_listener_is_open() {
+        let (stalled, mut peer) = duplex(64);
+        let (close_listener, closed) = oneshot::channel();
+        let connections =
+            stream::iter([Ok(stalled)]).chain(stream::once(closed).filter_map(|_| async { None }));
+        let incoming = negotiate_tls(connections, test_acceptor(), Duration::ZERO);
+        pin_mut!(incoming);
+        let mut byte = [0];
+        tokio::select! {
+            biased;
+            _ = incoming.next() => panic!("listener ended before it was closed"),
+            result = timeout(TEST_TIMEOUT, peer.read(&mut byte)) => {
+                assert_eq!(result.unwrap().unwrap(), 0);
+            }
+        }
+        close_listener.send(()).unwrap();
+        assert!(
+            timeout(TEST_TIMEOUT, incoming.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_handshakes_are_bounded_and_cancelled() {
+        let (sockets, mut peers): (Vec<_>, Vec<_>) =
+            (0..=MAX_PENDING_HANDSHAKES).map(|_| duplex(64)).unzip();
+        let accepted = Cell::new(0);
+        let capacity_changed = Notify::new();
+        let connections = stream::iter(sockets.into_iter().map(Ok)).inspect(|_| {
+            let count = accepted.get() + 1;
+            accepted.set(count);
+            if count >= MAX_PENDING_HANDSHAKES {
+                capacity_changed.notify_one();
+            }
+        });
+        let mut incoming = Box::pin(negotiate_tls(
+            connections,
+            test_acceptor(),
+            Duration::from_secs(60),
+        ));
+
+        for replaced in [false, true] {
+            if replaced {
+                drop(peers.remove(0));
+            }
+            tokio::select! {
+                biased;
+                _ = incoming.next() => panic!("a stalled peer completed its handshake"),
+                seen = timeout(TEST_TIMEOUT, capacity_changed.notified()) => seen.unwrap(),
+            }
+            assert_eq!(
+                accepted.get(),
+                MAX_PENDING_HANDSHAKES + usize::from(replaced)
+            );
+        }
+
+        drop(incoming);
+        timeout(TEST_TIMEOUT, async {
+            for mut peer in peers {
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fatal_accept_error_waits_for_pending_handshake() {
+        let (stalled, peer) = duplex(64);
+        let (report_fatal, fatal_seen) = oneshot::channel();
+        let connections = stream::iter([Ok(stalled), Err(io::ErrorKind::ConnectionAborted.into())])
+            .chain(stream::once(async {
+                report_fatal.send(()).unwrap();
+                Err(io::ErrorKind::PermissionDenied.into())
+            }))
+            .chain(stream::once(async {
+                panic!("polled after the fatal accept error")
+            }));
+        let incoming = negotiate_tls(connections, test_acceptor(), Duration::from_secs(60));
+        pin_mut!(incoming);
+        let mut next = incoming.next();
+        tokio::select! {
+            biased;
+            _ = &mut next => panic!("listener ended while a handshake was pending"),
+            seen = timeout(TEST_TIMEOUT, fatal_seen) => seen.unwrap().unwrap(),
+        }
+        drop(peer);
+        assert!(matches!(
+            timeout(TEST_TIMEOUT, next).await,
+            Ok(Some(Err(error))) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+        assert!(incoming.next().await.is_none());
     }
 }
