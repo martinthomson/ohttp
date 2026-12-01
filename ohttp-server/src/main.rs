@@ -73,6 +73,9 @@ fn generate_reply(
 
 fn write_target_reply(request: &[u8], mode: Mode) -> Result<Vec<u8>, bhttp::Error> {
     let bin_request = Message::read_bhttp(&mut Cursor::new(request))?;
+    if !bin_request.control().is_request() {
+        return Err(bhttp::Error::ExpectedRequest);
+    }
 
     let mut bin_response = Message::response(StatusCode::OK);
     bin_response.write_content(b"Received:\r\n---8<---\r\n");
@@ -179,4 +182,19 @@ async fn main() -> Res<()> {
     warp::serve(filter).serve_incoming(incoming).await;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn rejects_response_as_request() {
+        let mut wire = Vec::new();
+        super::Message::response(super::StatusCode::OK)
+            .write_bhttp(super::Mode::KnownLength, &mut wire)
+            .unwrap();
+        assert!(matches!(
+            super::write_target_reply(&wire, super::Mode::KnownLength),
+            Err(bhttp::Error::ExpectedRequest)
+        ));
+    }
 }
