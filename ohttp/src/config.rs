@@ -42,6 +42,10 @@ impl SymmetricSuite {
     pub fn aead(self) -> AeadId {
         self.aead
     }
+
+    fn supported(self, kem: Kem) -> bool {
+        HpkeConfig::new(kem, self.kdf, self.aead).supported()
+    }
 }
 
 /// The key configuration of a server.  This can be used by both client and server.
@@ -65,7 +69,7 @@ impl KeyConfig {
     /// Remove unsupported symmetric suites.
     /// Fails if none of the suites are supported.
     fn strip_unsupported(symmetric: &mut Vec<SymmetricSuite>, kem: Kem) -> Res<()> {
-        symmetric.retain(|s| HpkeConfig::new(kem, s.kdf(), s.aead()).supported());
+        symmetric.retain(|s| s.supported(kem));
         if symmetric.is_empty() {
             Err(Error::Unsupported)
         } else {
@@ -203,18 +207,20 @@ impl KeyConfig {
         if !kem_config.supported() {
             return Err(Error::Unsupported);
         }
-        let mut symmetric = Vec::new();
-        while !suites.is_empty() {
-            let kdf = Kdf::try_from(suites.read_u16::<NetworkEndian>()?);
-            let aead = AeadId::try_from(suites.read_u16::<NetworkEndian>()?);
-            // Skip any suites with unknown identifiers.
-            if let (Ok(kdf), Ok(aead)) = (kdf, aead) {
-                symmetric.push(SymmetricSuite::new(kdf, aead));
-            }
-        }
-
         let pk = HpkeR::decode_public_key(kem, pk_buf)?;
-        Self::strip_unsupported(&mut symmetric, kem)?;
+        let (suites, _) = suites.as_chunks::<4>();
+        let symmetric: Vec<_> = suites
+            .iter()
+            .filter_map(|&[k0, k1, a0, a1]| {
+                let kdf = Kdf::try_from(u16::from_be_bytes([k0, k1])).ok()?;
+                let aead = AeadId::try_from(u16::from_be_bytes([a0, a1])).ok()?;
+                let suite = SymmetricSuite::new(kdf, aead);
+                suite.supported(kem).then_some(suite)
+            })
+            .collect();
+        if symmetric.is_empty() {
+            return Err(Error::Unsupported);
+        }
 
         Ok(Self {
             key_id,
@@ -375,6 +381,10 @@ mod test {
         // And then with an extra byte at the end.
         x25519.push(0);
         assert!(matches!(KeyConfig::decode(&x25519), Err(Error::Format)));
+
+        x25519.truncate(37);
+        x25519[35..37].fill(0);
+        assert!(matches!(KeyConfig::decode(&x25519), Err(Error::Format)));
     }
 
     /// Truncate the KDF+AEAD list badly.
@@ -432,6 +442,16 @@ mod test {
         list.extend_from_slice(&u16::try_from(x25519.len()).unwrap().to_be_bytes());
         list.extend_from_slice(&x25519);
         assert!(KeyConfig::decode_list(&list).unwrap().is_empty());
+
+        #[cfg(feature = "rust-hpke")]
+        {
+            // HKDF-SHA512 and AES-128-GCM are recognized, but this pair is unsupported.
+            x25519[37..41].copy_from_slice(&[0, 3, 0, 1]);
+            assert!(matches!(
+                KeyConfig::decode(&x25519),
+                Err(Error::Unsupported)
+            ));
+        }
     }
 
     /// Suites with unknown identifiers are skipped.
@@ -439,14 +459,20 @@ mod test {
     fn decode_unknown_suite() {
         init();
 
-        let mut config = KeyConfig::new(KEY_ID, KEM, Vec::from(SYMMETRIC))
+        let x25519 = KeyConfig::new(KEY_ID, KEM, Vec::from(SYMMETRIC))
             .unwrap()
             .encode()
             .unwrap();
-        // Replace the first suite with the reserved value of 0x0000.
-        config[37..41].fill(0);
-        let config = KeyConfig::decode(&config).unwrap();
-        assert_eq!(config.symmetric, &SYMMETRIC[1..]);
+        let suites_start = x25519.len() - size_of::<[u16; 2]>() * SYMMETRIC.len();
+        for offset in [0, size_of::<u16>()] {
+            let mut encoded = x25519.clone();
+            let start = suites_start + offset;
+            encoded[start..start + size_of::<u16>()].fill(0);
+            assert_eq!(
+                KeyConfig::decode(&encoded).unwrap().symmetric,
+                &SYMMETRIC[1..]
+            );
+        }
 
         let mut config = KeyConfig::new(KEY_ID, KEM, vec![SYMMETRIC[0]])
             .unwrap()
