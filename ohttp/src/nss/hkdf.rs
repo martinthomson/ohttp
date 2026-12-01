@@ -73,13 +73,34 @@ impl Hkdf {
         })
     }
 
+    fn derive(
+        key: &SymKey,
+        mut params: CK_HKDF_PARAMS,
+        mechanism: CK_MECHANISM_TYPE,
+        target: CK_MECHANISM_TYPE,
+        len: usize,
+    ) -> Res<SymKey> {
+        let mut params_item = ParamItem::new(&mut params);
+        let ptr = unsafe {
+            sys::PK11_Derive(
+                key.ptr(),
+                mechanism,
+                params_item.ptr(),
+                target,
+                CK_MECHANISM_TYPE::from(CKA_DERIVE),
+                c_int::try_from(len).unwrap(),
+            )
+        };
+        SymKey::from_ptr(ptr)
+    }
+
     pub fn extract(&self, salt: &[u8], ikm: &SymKey) -> Res<SymKey> {
         let salt_type = if salt.is_empty() {
             CKF_HKDF_SALT_NULL
         } else {
             CKF_HKDF_SALT_DATA
         };
-        let mut params = CK_HKDF_PARAMS {
+        let params = CK_HKDF_PARAMS {
             bExtract: CK_BBOOL::from(true),
             bExpand: CK_BBOOL::from(false),
             prfHashMechanism: self.mech(),
@@ -90,19 +111,8 @@ impl Hkdf {
             pInfo: null_mut(),
             ulInfoLen: 0,
         };
-        let mut params_item = ParamItem::new(&mut params);
-        let ptr = unsafe {
-            sys::PK11_Derive(
-                ikm.ptr(),
-                CK_MECHANISM_TYPE::from(CKM_HKDF_DERIVE),
-                params_item.ptr(),
-                CK_MECHANISM_TYPE::from(CKM_HKDF_DERIVE),
-                CK_MECHANISM_TYPE::from(CKA_DERIVE),
-                0,
-            )
-        };
-
-        let prk = SymKey::from_ptr(ptr)?;
+        let hkdf = CK_MECHANISM_TYPE::from(CKM_HKDF_DERIVE);
+        let prk = Self::derive(ikm, params, hkdf, hkdf, 0)?;
         trace!(
             "HKDF extract: salt={salt} ikm={ikm:?} prk={prk:?}",
             salt = Hex(salt),
@@ -126,19 +136,14 @@ impl Hkdf {
     }
 
     pub fn expand_key(&self, prk: &SymKey, info: &[u8], key_mech: KeyMechanism) -> Res<SymKey> {
-        let mut params = self.expand_params(info);
-        let mut params_item = ParamItem::new(&mut params);
-        let ptr = unsafe {
-            sys::PK11_Derive(
-                prk.ptr(),
-                CK_MECHANISM_TYPE::from(CKM_HKDF_DERIVE),
-                params_item.ptr(),
-                key_mech.mech(),
-                CK_MECHANISM_TYPE::from(CKA_DERIVE),
-                c_int::try_from(key_mech.len()).unwrap(),
-            )
-        };
-        let okm = SymKey::from_ptr(ptr)?;
+        let params = self.expand_params(info);
+        let okm = Self::derive(
+            prk,
+            params,
+            CK_MECHANISM_TYPE::from(CKM_HKDF_DERIVE),
+            key_mech.mech(),
+            key_mech.len(),
+        )?;
         trace!(
             "HKDF expand_key: prk={prk:?} info={info} okm={okm:?}",
             info = Hex(info),
@@ -147,19 +152,14 @@ impl Hkdf {
     }
 
     pub fn expand_data(&self, prk: &SymKey, info: &[u8], len: usize) -> Res<Vec<u8>> {
-        let mut params = self.expand_params(info);
-        let mut params_item = ParamItem::new(&mut params);
-        let ptr = unsafe {
-            sys::PK11_Derive(
-                prk.ptr(),
-                CK_MECHANISM_TYPE::from(CKM_HKDF_DATA),
-                params_item.ptr(),
-                CK_MECHANISM_TYPE::from(CKM_HKDF_DERIVE),
-                CK_MECHANISM_TYPE::from(CKA_DERIVE),
-                c_int::try_from(len).unwrap(),
-            )
-        };
-        let k = SymKey::from_ptr(ptr)?;
+        let params = self.expand_params(info);
+        let k = Self::derive(
+            prk,
+            params,
+            CK_MECHANISM_TYPE::from(CKM_HKDF_DATA),
+            CK_MECHANISM_TYPE::from(CKM_HKDF_DERIVE),
+            len,
+        )?;
         trace!(
             "HKDF expand_data: prk={prk:?} info={info} okm={k:?}",
             info = Hex(info),
