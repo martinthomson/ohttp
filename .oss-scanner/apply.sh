@@ -9,7 +9,7 @@ i="${2:-1}"
 p="${d}/patches/${i}.patch"
 [[ -f "$p" ]] || ! echo "No patch found in $p"
 n="${d##*/}"
-printf "\n\nReported by oss-scanner as $n" > "$d/COMMIT_TEMPLATE"
+printf "\nReported by oss-scanner as $n\n\n" > "$d/COMMIT_MSG"
 
 [[ "$(ls "${d}/patches" | wc -l)" == 1 ]] || n="${n}-${i}"
 t="$(git rev-parse --show-toplevel)"
