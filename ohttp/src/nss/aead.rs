@@ -131,9 +131,13 @@ impl Aead {
     }
 
     fn do_open(ctx: &Context, aad: &[u8], ct: &[u8], nonce: &mut [u8], gfun: u32) -> Res<Vec<u8>> {
+        let pt_expected = ct.len().checked_sub(TAG_LEN).ok_or(Error::Truncated)?;
+        let maxout = c_int::try_from(ct.len()).map_err(|_| Error::Internal)?;
+        let aad_len = c_int::try_from(aad.len()).map_err(|_| Error::Internal)?;
+        let input_len = maxout - c_int_len(TAG_LEN);
+        let mut tag = <[u8; TAG_LEN]>::try_from(&ct[pt_expected..])?;
         let mut pt = vec![0; ct.len()]; // NSS needs more space than it uses for plaintext.
         let mut pt_len: c_int = 0;
-        let pt_expected = ct.len().checked_sub(TAG_LEN).ok_or(Error::Truncated)?;
         secstatus_to_res(unsafe {
             PK11_AEADOp(
                 ctx.ptr(),
@@ -142,19 +146,20 @@ impl Aead {
                 nonce.as_mut_ptr(),
                 c_int_len(nonce.len()),
                 aad.as_ptr(),
-                c_int_len(aad.len()),
+                aad_len,
                 pt.as_mut_ptr(),
                 &raw mut pt_len,
-                c_int_len(pt.len()),                     // signed :(
-                ct.as_ptr().add(pt_expected).cast_mut(), // const cast :(
+                maxout,
+                tag.as_mut_ptr(),
                 c_int_len(TAG_LEN),
                 ct.as_ptr(),
-                c_int_len(pt_expected),
+                input_len,
             )
         })?;
-        let len = usize::try_from(pt_len).unwrap();
-        debug_assert_eq!(len, pt_expected);
-        pt.truncate(len);
+        if pt_len != input_len {
+            return Err(Error::Internal);
+        }
+        pt.truncate(pt_expected);
         Ok(pt)
     }
 
@@ -193,7 +198,10 @@ impl Encrypt for Aead {
         // Ciphertext with enough space for the tag.
         // Even though we give the operation a separate buffer for the tag,
         // reserve the capacity on allocation.
-        let mut ct = vec![0; pt.len() + TAG_LEN];
+        let size = pt.len().checked_add(TAG_LEN).ok_or(Error::Internal)?;
+        let maxout = c_int::try_from(size).map_err(|_| Error::Internal)?;
+        let aad_len = c_int::try_from(aad.len()).map_err(|_| Error::Internal)?;
+        let mut ct = vec![0; size];
         let mut ct_len: c_int = 0;
         let mut tag = vec![0; TAG_LEN];
         secstatus_to_res(unsafe {
@@ -204,18 +212,20 @@ impl Encrypt for Aead {
                 nonce.as_mut_ptr(),
                 c_int_len(nonce.len()),
                 aad.as_ptr(),
-                c_int_len(aad.len()),
+                aad_len,
                 ct.as_mut_ptr(),
                 &raw mut ct_len,
-                c_int_len(ct.len()), // signed :(
+                maxout,
                 tag.as_mut_ptr(),
                 c_int_len(tag.len()),
                 pt.as_ptr(),
                 c_int_len(pt.len()),
             )
         })?;
-        ct.truncate(usize::try_from(ct_len).unwrap());
-        debug_assert_eq!(ct.len(), pt.len());
+        if ct_len != c_int_len(pt.len()) {
+            return Err(Error::Internal);
+        }
+        ct.truncate(pt.len());
         ct.append(&mut tag);
         Ok(ct)
     }
