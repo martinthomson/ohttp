@@ -5,15 +5,12 @@ use std::borrow::BorrowMut;
 use crate::{Error, ReadSeek, Res};
 
 pub const HTAB: u8 = 0x09;
-#[cfg(feature = "http")]
 pub const NL: u8 = 0x0a;
-#[cfg(feature = "http")]
 pub const CR: u8 = 0x0d;
 pub const SP: u8 = 0x20;
 pub const COMMA: u8 = 0x2c;
 #[cfg(feature = "http")]
 pub const SLASH: u8 = 0x2f;
-#[cfg(feature = "http")]
 pub const COLON: u8 = 0x3a;
 #[cfg(feature = "http")]
 pub const SEMICOLON: u8 = 0x3b;
@@ -33,6 +30,33 @@ pub fn trim_ows(v: &[u8]) -> &[u8] {
         }
     }
     &v[..0]
+}
+
+fn is_tchar(x: u8) -> bool {
+    x.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&x)
+}
+
+/// Field name checks from <https://www.rfc-editor.org/info/rfc9113/#section-8.2.1>
+/// Except that it allows uppercase characters in names.
+/// See Section 3.6 of RFC 9292: a token, or a pseudo-field that is not control data.
+pub fn is_valid_name(n: &[u8], allow_pseudo: bool) -> bool {
+    const CONTROL: &[&[u8]] = &[b"method", b"scheme", b"authority", b"path", b"status"];
+    let token = if allow_pseudo && let Some(name) = n.strip_prefix(&[COLON]) {
+        if CONTROL.contains(&name) {
+            return false;
+        }
+        name
+    } else {
+        n
+    };
+    !token.is_empty() && token.iter().all(|&x| is_tchar(x))
+}
+
+/// Field value checks from <https://www.rfc-editor.org/info/rfc9113/#section-8.2.1>
+pub fn is_valid_value(v: &[u8]) -> bool {
+    v.first().is_none_or(|x| !is_ows(*x))
+        && v.last().is_none_or(|x| !is_ows(*x))
+        && !v.iter().any(|&x| x == 0 || x == NL || x == CR)
 }
 
 #[cfg(feature = "http")]
