@@ -215,15 +215,12 @@ impl std::fmt::Debug for SymKey {
 
 unsafe impl Send for SymKey {}
 
-/// Generate a randomized buffer.
-#[must_use]
-pub fn random(size: usize) -> Vec<u8> {
-    let mut buf = vec![0; size];
+/// Fill a buffer with random bytes.
+pub fn fill_random(buf: &mut [u8]) {
     secstatus_to_res(unsafe {
         PK11_GenerateRandom(buf.as_mut_ptr(), c_int::try_from(buf.len()).unwrap())
     })
     .unwrap();
-    buf
 }
 
 pub(crate) struct ParamItem<'a, T: 'a> {
@@ -284,13 +281,17 @@ impl Item {
 
 #[cfg(test)]
 mod test {
-    use super::random;
+    use super::fill_random;
     use crate::init;
 
     #[test]
     fn randomness() {
         init();
         // If this ever fails, there is either a bug, or it's time to buy a lottery ticket.
-        assert_ne!(random(16), random(16));
+        let mut first = [0; 16];
+        let mut second = [0; 16];
+        fill_random(&mut first);
+        fill_random(&mut second);
+        assert_ne!(first, second);
     }
 }

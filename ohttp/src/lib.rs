@@ -30,9 +30,9 @@ use log::trace;
 use crate::nss::{
     PublicKey, SymKey,
     aead::{Aead, Mode, NONCE_LEN},
+    fill_random,
     hkdf::{Hkdf, KeyMechanism},
     hpke::{Config as HpkeConfig, Exporter, HpkeR, HpkeS},
-    random,
 };
 #[cfg(feature = "stream")]
 use crate::stream::{ClientRequest as StreamClient, ServerRequest as ServerRequestStream};
@@ -43,7 +43,7 @@ pub use crate::{
 use crate::{err::Res, hpke::Aead as AeadId};
 #[cfg(feature = "rust-hpke")]
 use crate::{
-    rand::random,
+    rand::fill_random,
     rh::{
         SymKey,
         aead::{Aead, Mode, NONCE_LEN},
@@ -258,33 +258,36 @@ fn make_aead(mode: Mode, cfg: HpkeConfig, secret: &SymKey, enc: &[u8], nonce: &[
 /// The only way to obtain one of these is through `Server::decapsulate()`.
 #[cfg(feature = "server")]
 pub struct ServerResponse {
-    response_nonce: Vec<u8>,
+    response_nonce: [u8; MAX_ENTROPY],
+    nonce_len: usize,
     aead: Aead,
 }
 
 #[cfg(feature = "server")]
 impl ServerResponse {
     fn new(hpke: &HpkeR, enc: &[u8]) -> Res<Self> {
-        let response_nonce = random(entropy(hpke.config()));
+        let nonce_len = entropy(hpke.config());
+        let mut response_nonce = [0; MAX_ENTROPY];
+        let nonce = response_nonce.get_mut(..nonce_len).ok_or(Error::Internal)?;
+        fill_random(nonce);
         let aead = make_aead(
             Mode::Encrypt,
             hpke.config(),
             &export_secret(hpke, LABEL_RESPONSE, hpke.config())?,
             enc,
-            &response_nonce,
+            nonce,
         )?;
         Ok(Self {
             response_nonce,
+            nonce_len,
             aead,
         })
     }
 
     /// Consume this object by encapsulating a response.
     pub fn encapsulate(mut self, response: &[u8]) -> Res<Vec<u8>> {
-        let mut enc_response = self.response_nonce;
-        let mut ct = self.aead.seal(&[], response)?;
-        enc_response.append(&mut ct);
-        Ok(enc_response)
+        self.aead
+            .seal_with_prefix(&[], response, &self.response_nonce[..self.nonce_len])
     }
 }
 
@@ -531,24 +534,32 @@ mod test {
             Err(Error::Unsupported) => return,
             Err(error) => panic!("could not create {kem:?} configuration: {error}"),
         };
+        round_trip_payloads(server_config, REQUEST, RESPONSE);
+    }
+
+    fn round_trip_payloads(server_config: KeyConfig, request: &[u8], response: &[u8]) {
+        let kem = server_config.kem;
         let server = Server::new(server_config).unwrap();
         let encoded_config = server.config().encode().unwrap();
         trace!("{kem:?} Config: {}", Hex(&encoded_config));
 
         let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
-        let (enc_request, client_response) = client.encapsulate(REQUEST).unwrap();
-        trace!("Request: {}", Hex(REQUEST));
+        let aead = client.config.aead();
+        let (enc_request, client_response) = client.encapsulate(request).unwrap();
+        trace!("Request: {}", Hex(request));
         trace!("{kem:?} Encapsulated Request: {}", Hex(&enc_request));
 
-        let (request, server_response) = server.decapsulate(&enc_request).unwrap();
-        assert_eq!(&request[..], REQUEST);
+        let (clear, server_response) = server.decapsulate(&enc_request).unwrap();
+        assert_eq!(clear, request);
 
-        let enc_response = server_response.encapsulate(RESPONSE).unwrap();
+        let enc_response = server_response.encapsulate(response).unwrap();
+        let overhead = aead.n_n().max(aead.n_k()) + aead.n_t();
+        assert_eq!(enc_response.len(), response.len() + overhead);
         trace!("{kem:?} Encapsulated Response: {}", Hex(&enc_response));
 
-        let response = client_response.decapsulate(&enc_response).unwrap();
-        assert_eq!(&response[..], RESPONSE);
-        trace!("Response: {}", Hex(RESPONSE));
+        let opened = client_response.decapsulate(&enc_response).unwrap();
+        assert_eq!(opened, response);
+        trace!("Response: {}", Hex(response));
     }
 
     #[cfg(feature = "rust-hpke")]
@@ -581,6 +592,12 @@ mod test {
     #[test]
     fn request_response_xwing() {
         request_response_kem(Kem::XWing);
+    }
+
+    #[test]
+    fn empty_payload_round_trip() {
+        init();
+        round_trip_payloads(make_config(), &[], &[]);
     }
 
     #[test]
@@ -637,6 +654,13 @@ mod test {
 
         let mut response = server_response.encapsulate(RESPONSE).unwrap();
         *response.last_mut().unwrap() ^= 1;
+        assert!(client_response.decapsulate(&response).is_err());
+
+        let client = ClientRequest::from_encoded_config(&encoded).unwrap();
+        let (request, client_response) = client.encapsulate(REQUEST).unwrap();
+        let (_, server_response) = server.decapsulate(&request).unwrap();
+        let mut response = server_response.encapsulate(RESPONSE).unwrap();
+        response[0] ^= 1; // The response nonce precedes the ciphertext.
         assert!(client_response.decapsulate(&response).is_err());
     }
 
