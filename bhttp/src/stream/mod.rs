@@ -9,7 +9,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use futures::{AsyncRead, Stream, TryStreamExt, stream::unfold};
+use futures::{AsyncRead, Stream, TryStreamExt, stream::try_unfold};
 
 use crate::{
     COOKIE, ControlData, Error, Field, FieldSection, Header, InformationalResponse, Message, Mode,
@@ -239,6 +239,7 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
     /// Produces a stream of informational responses from a fresh message.
     /// Returns an empty stream if passed a request (or if there are no informational responses).
     /// Error values on the stream indicate failures.
+    /// The stream ends after it produces an error.
     ///
     /// There is no need to call this method to read a request, though
     /// doing so is harmless.
@@ -248,12 +249,12 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
     /// method again to get any additional informational responses or
     /// call `header()` to get the message header.
     pub fn informational(&mut self) -> impl Stream<Item = Res<InformationalResponse>> + '_ {
-        unfold(self, |this| async move {
+        try_unfold(self, |this| async move {
             if matches!(this.state, AsyncMessageState::Failed) {
                 // The error that caused the failure was already produced.
-                return None;
+                return Ok(None);
             }
-            this.next_info().await.transpose().map(|info| (info, this))
+            Ok(this.next_info().await?.map(|info| (info, this)))
         })
     }
 
@@ -466,7 +467,7 @@ impl AsyncReadMessage for Message {
 mod test {
     use std::pin::pin;
 
-    use futures::{AsyncReadExt, FutureExt, TryStreamExt};
+    use futures::{AsyncReadExt, FutureExt, StreamExt, TryStreamExt};
     use sync_async::{Dribble, Stutter, SyncRead, SyncResolve, SyncTryCollect};
 
     use crate::{Error, Message, Mode, StatusCode, stream::AsyncReadMessage};
@@ -547,6 +548,30 @@ mod test {
         assert_eq!(body, [] as [u8; 0]);
         let err = pin!(msg.trailer()).sync_resolve().unwrap_err();
         assert!(matches!(err, Error::InvalidField));
+    }
+
+    /// The stream of informational responses ends after an error,
+    /// even if the caller keeps polling it.
+    #[test]
+    fn informational_error() {
+        fn validate_error(mut buf: &[u8], info_count: usize) {
+            let mut msg = Message::async_read(&mut buf);
+            // `take()` stops this from running forever if the stream doesn't end.
+            let stream = msg.informational().take(info_count + 2);
+            let items = pin!(stream.collect::<Vec<_>>()).sync_resolve();
+            assert_eq!(items.len(), info_count + 1);
+            assert!(items[..info_count].iter().all(Result::is_ok));
+            assert!(matches!(items[info_count], Err(Error::Truncated)));
+        }
+
+        // An empty message.
+        validate_error(&[], 0);
+        // A response that is truncated in the middle of the status code.
+        validate_error(&[1, 64], 0);
+        // A request that is truncated in the control data.
+        validate_error(&REQUEST1[..3], 0);
+        // Any informational responses that precede the error are still produced.
+        validate_error(&[1, 64, 103, 0, 64], 1);
     }
 
     #[test]
