@@ -1667,4 +1667,78 @@ mod test {
         assert!(client_response.read(&mut buf).sync_resolve().is_err());
         assert!(client_response.read(&mut buf).sync_resolve().is_err());
     }
+
+    /// A writer that always fails, as though the connection was lost.
+    struct Broken;
+
+    impl AsyncWrite for Broken {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<IoResult<usize>> {
+            Poll::Ready(Err(IoError::from(ErrorKind::BrokenPipe)))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<IoResult<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<IoResult<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Check that errors from the underlying writer are reported,
+    /// no matter which operation encounters them.
+    fn assert_broken<W: AsyncWrite + Unpin>(mut w: W) {
+        let err = w.write(REQUEST).sync_resolve().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+        let err = w.flush().sync_resolve().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+        let err = w.close().sync_resolve().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+    }
+
+    /// A request always starts with the header buffered,
+    /// so a failure to write that needs to produce an error.
+    #[test]
+    fn request_write_error() {
+        init();
+
+        let server_config = make_config();
+        let server = Server::new(server_config).unwrap();
+        let encoded_config = server.config().encode().unwrap();
+
+        let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
+        let client_request = client.encapsulate_stream(Broken).unwrap();
+        assert_broken(client_request);
+    }
+
+    /// A response always starts with the nonce buffered,
+    /// so a failure to write that needs to produce an error.
+    #[test]
+    fn response_write_error() {
+        init();
+
+        let server_config = make_config();
+        let server = Server::new(server_config).unwrap();
+        let encoded_config = server.config().encode().unwrap();
+
+        // The client sends a request.
+        let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
+        let (mut request_read, request_write) = Pipe::new();
+        let mut client_request = client.encapsulate_stream(request_write).unwrap();
+        client_request.write_all(REQUEST).sync_resolve().unwrap();
+        client_request.close().sync_resolve().unwrap();
+        let enc_request = request_read.sync_read_to_end();
+
+        // The server receives a request.
+        let mut server_request = server.decapsulate_stream(&enc_request[..]);
+        assert_eq!(server_request.sync_read_to_end(), REQUEST);
+
+        // The server fails to send a response.
+        let server_response = server_request.response(Broken).unwrap();
+        assert_broken(server_response);
+    }
 }
