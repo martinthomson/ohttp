@@ -448,6 +448,32 @@ mod test {
     }
 
     #[test]
+    fn request_response_kdf() {
+        init();
+
+        for kdf in [Kdf::HkdfSha384, Kdf::HkdfSha512] {
+            if !super::HpkeConfig::new(KEM, kdf, Aead::Aes128Gcm).supported() {
+                continue;
+            }
+
+            let symmetric = vec![SymmetricSuite::new(kdf, Aead::Aes128Gcm)];
+            let server_config = KeyConfig::new(KEY_ID, KEM, symmetric).unwrap();
+            let server = Server::new(server_config).unwrap();
+            let encoded_config = server.config().encode().unwrap();
+
+            let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
+            let (enc_request, client_response) = client.encapsulate(REQUEST).unwrap();
+
+            let (request, server_response) = server.decapsulate(&enc_request).unwrap();
+            assert_eq!(&request[..], REQUEST);
+
+            let enc_response = server_response.encapsulate(RESPONSE).unwrap();
+            let response = client_response.decapsulate(&enc_response).unwrap();
+            assert_eq!(&response[..], RESPONSE);
+        }
+    }
+
+    #[test]
     fn secrets_not_logged() {
         // Test Case 1 from <https://tools.ietf.org/html/rfc5869#appendix-A.1>,
         // with the salt split into `enc` and the response nonce.
