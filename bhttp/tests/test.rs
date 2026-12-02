@@ -31,34 +31,47 @@ const CHUNKED_INDETERMINATE: &[u8] = &[
     0x00,
 ];
 
+/// A sample HTTP/1.1 request with very little in it.
 const REQUEST: &[u8] = b"GET /hello.txt HTTP/1.1\r\n\
-                         user-agent: curl/7.16.3 libcurl/7.16.3 OpenSSL/0.9.7l zlib/1.2.3\r\n\
                          host: www.example.com\r\n\
+                         user-agent: curl/7.16.3 libcurl/7.16.3 OpenSSL/0.9.7l zlib/1.2.3\r\n\
                          accept-language: en, mi\r\n\
                          \r\n";
+
+/// That same request in known-length binary form.
 const REQUEST_KNOWN: &[u8] = &[
-    0x00, 0x03, 0x47, 0x45, 0x54, 0x05, 0x68, 0x74, 0x74, 0x70, 0x73, 0x00, 0x0a, 0x2f, 0x68, 0x65,
-    0x6c, 0x6c, 0x6f, 0x2e, 0x74, 0x78, 0x74, 0x40, 0x6c, 0x0a, 0x75, 0x73, 0x65, 0x72, 0x2d, 0x61,
-    0x67, 0x65, 0x6e, 0x74, 0x34, 0x63, 0x75, 0x72, 0x6c, 0x2f, 0x37, 0x2e, 0x31, 0x36, 0x2e, 0x33,
-    0x20, 0x6c, 0x69, 0x62, 0x63, 0x75, 0x72, 0x6c, 0x2f, 0x37, 0x2e, 0x31, 0x36, 0x2e, 0x33, 0x20,
-    0x4f, 0x70, 0x65, 0x6e, 0x53, 0x53, 0x4c, 0x2f, 0x30, 0x2e, 0x39, 0x2e, 0x37, 0x6c, 0x20, 0x7a,
-    0x6c, 0x69, 0x62, 0x2f, 0x31, 0x2e, 0x32, 0x2e, 0x33, 0x04, 0x68, 0x6f, 0x73, 0x74, 0x0f, 0x77,
-    0x77, 0x77, 0x2e, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x63, 0x6f, 0x6d, 0x0f, 0x61,
-    0x63, 0x63, 0x65, 0x70, 0x74, 0x2d, 0x6c, 0x61, 0x6e, 0x67, 0x75, 0x61, 0x67, 0x65, 0x06, 0x65,
-    0x6e, 0x2c, 0x20, 0x6d, 0x69, 0x00, 0x00,
+    0x00, 0x03, 0x47, 0x45, 0x54, 0x05, 0x68, 0x74, 0x74, 0x70, 0x73, 0x0f, 0x77, 0x77, 0x77, 0x2e,
+    0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x63, 0x6f, 0x6d, 0x0a, 0x2f, 0x68, 0x65, 0x6c,
+    0x6c, 0x6f, 0x2e, 0x74, 0x78, 0x74, 0x40, 0x6c, 0x04, 0x68, 0x6f, 0x73, 0x74, 0x0f, 0x77, 0x77,
+    0x77, 0x2e, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x63, 0x6f, 0x6d, 0x0a, 0x75, 0x73,
+    0x65, 0x72, 0x2d, 0x61, 0x67, 0x65, 0x6e, 0x74, 0x34, 0x63, 0x75, 0x72, 0x6c, 0x2f, 0x37, 0x2e,
+    0x31, 0x36, 0x2e, 0x33, 0x20, 0x6c, 0x69, 0x62, 0x63, 0x75, 0x72, 0x6c, 0x2f, 0x37, 0x2e, 0x31,
+    0x36, 0x2e, 0x33, 0x20, 0x4f, 0x70, 0x65, 0x6e, 0x53, 0x53, 0x4c, 0x2f, 0x30, 0x2e, 0x39, 0x2e,
+    0x37, 0x6c, 0x20, 0x7a, 0x6c, 0x69, 0x62, 0x2f, 0x31, 0x2e, 0x32, 0x2e, 0x33, 0x0f, 0x61, 0x63,
+    0x63, 0x65, 0x70, 0x74, 0x2d, 0x6c, 0x61, 0x6e, 0x67, 0x75, 0x61, 0x67, 0x65, 0x06, 0x65, 0x6e,
+    0x2c, 0x20, 0x6d, 0x69, 0x00, 0x00,
 ];
 
+/// That same request in indeterminate length.
 const REQUEST_INDETERMINATE: &[u8] = &[
-    0x02, 0x03, 0x47, 0x45, 0x54, 0x05, 0x68, 0x74, 0x74, 0x70, 0x73, 0x00, 0x0a, 0x2f, 0x68, 0x65,
-    0x6c, 0x6c, 0x6f, 0x2e, 0x74, 0x78, 0x74, 0x0a, 0x75, 0x73, 0x65, 0x72, 0x2d, 0x61, 0x67, 0x65,
-    0x6e, 0x74, 0x34, 0x63, 0x75, 0x72, 0x6c, 0x2f, 0x37, 0x2e, 0x31, 0x36, 0x2e, 0x33, 0x20, 0x6c,
-    0x69, 0x62, 0x63, 0x75, 0x72, 0x6c, 0x2f, 0x37, 0x2e, 0x31, 0x36, 0x2e, 0x33, 0x20, 0x4f, 0x70,
-    0x65, 0x6e, 0x53, 0x53, 0x4c, 0x2f, 0x30, 0x2e, 0x39, 0x2e, 0x37, 0x6c, 0x20, 0x7a, 0x6c, 0x69,
-    0x62, 0x2f, 0x31, 0x2e, 0x32, 0x2e, 0x33, 0x04, 0x68, 0x6f, 0x73, 0x74, 0x0f, 0x77, 0x77, 0x77,
-    0x2e, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x63, 0x6f, 0x6d, 0x0f, 0x61, 0x63, 0x63,
-    0x65, 0x70, 0x74, 0x2d, 0x6c, 0x61, 0x6e, 0x67, 0x75, 0x61, 0x67, 0x65, 0x06, 0x65, 0x6e, 0x2c,
-    0x20, 0x6d, 0x69, 0x00, 0x00, 0x00,
+    0x02, 0x03, 0x47, 0x45, 0x54, 0x05, 0x68, 0x74, 0x74, 0x70, 0x73, 0x0f, 0x77, 0x77, 0x77, 0x2e,
+    0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x63, 0x6f, 0x6d, 0x0a, 0x2f, 0x68, 0x65, 0x6c,
+    0x6c, 0x6f, 0x2e, 0x74, 0x78, 0x74, 0x04, 0x68, 0x6f, 0x73, 0x74, 0x0f, 0x77, 0x77, 0x77, 0x2e,
+    0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x63, 0x6f, 0x6d, 0x0a, 0x75, 0x73, 0x65, 0x72,
+    0x2d, 0x61, 0x67, 0x65, 0x6e, 0x74, 0x34, 0x63, 0x75, 0x72, 0x6c, 0x2f, 0x37, 0x2e, 0x31, 0x36,
+    0x2e, 0x33, 0x20, 0x6c, 0x69, 0x62, 0x63, 0x75, 0x72, 0x6c, 0x2f, 0x37, 0x2e, 0x31, 0x36, 0x2e,
+    0x33, 0x20, 0x4f, 0x70, 0x65, 0x6e, 0x53, 0x53, 0x4c, 0x2f, 0x30, 0x2e, 0x39, 0x2e, 0x37, 0x6c,
+    0x20, 0x7a, 0x6c, 0x69, 0x62, 0x2f, 0x31, 0x2e, 0x32, 0x2e, 0x33, 0x0f, 0x61, 0x63, 0x63, 0x65,
+    0x70, 0x74, 0x2d, 0x6c, 0x61, 0x6e, 0x67, 0x75, 0x61, 0x67, 0x65, 0x06, 0x65, 0x6e, 0x2c, 0x20,
+    0x6d, 0x69, 0x00, 0x00, 0x00,
 ];
+
+/// When [`REQUEST`] is re-serialized, it includes an authority, like so.
+const REQUEST_WITH_AUTHORITY: &[u8] = b"GET https://www.example.com/hello.txt HTTP/1.1\r\n\
+                                        host: www.example.com\r\n\
+                                        user-agent: curl/7.16.3 libcurl/7.16.3 OpenSSL/0.9.7l zlib/1.2.3\r\n\
+                                        accept-language: en, mi\r\n\
+                                        \r\n";
 
 #[test]
 fn chunked_read() {
@@ -118,7 +131,7 @@ fn padded_to_http() {
     let m = Message::read_bhttp(&mut Cursor::new(&padded[..])).unwrap();
     let mut buf = Vec::new();
     m.write_http(&mut buf).unwrap();
-    assert_eq!(&buf[..], REQUEST);
+    assert_eq!(&buf[..], REQUEST_WITH_AUTHORITY);
 }
 
 #[test]
@@ -137,7 +150,7 @@ fn truncated_to_http() {
 
             let mut buf = Vec::new();
             m.write_http(&mut buf).unwrap();
-            assert_eq!(&buf[..], REQUEST);
+            assert_eq!(&buf[..], REQUEST_WITH_AUTHORITY);
         }
     }
 }
@@ -289,15 +302,172 @@ fn hop_by_hop() {
     assert!(m.header().get(b"upgrade").is_none());
 }
 
-/// Verify that very bad chunked encoding produces a result.
+/// The `Host` field of an HTTP/1.1 request comes from the authority,
+/// over any `Host` field in the message.
+#[test]
+fn host_from_authority() {
+    // GET https://public.example/ with "host: admin.internal".
+    const CONTRADICTION: &[u8] = b"\x00\x03GET\x05https\x0epublic.example\x01/\
+                                   \x14\x04host\x0eadmin.internal";
+    const EXPECTED: &[u8] = b"GET https://public.example/ HTTP/1.1\r\n\
+                              host: public.example\r\n\
+                              \r\n";
+
+    let mut m = Message::read_bhttp(&mut Cursor::new(CONTRADICTION)).unwrap();
+    let mut buf = Vec::new();
+    m.write_http(&mut buf).unwrap();
+    assert_eq!(&buf[..], EXPECTED);
+
+    // An added host field is simply dropped.
+    m.put_header("Host", "other.internal");
+    let mut buf = Vec::new();
+    m.write_http(&mut buf).unwrap();
+    assert_eq!(&buf[..], EXPECTED);
+
+    // Without any `Host` field, one is still added.
+    let m = Message::request(
+        b"GET".to_vec(),
+        b"https".to_vec(),
+        b"public.example".to_vec(),
+        b"/".to_vec(),
+    );
+    let mut buf = Vec::new();
+    m.write_http(&mut buf).unwrap();
+    assert_eq!(&buf[..], EXPECTED);
+
+    // Any userinfo in the authority is not written out.
+    let m = Message::request(
+        b"GET".to_vec(),
+        b"https".to_vec(),
+        b"user@public.example".to_vec(),
+        b"/".to_vec(),
+    );
+    let mut buf = Vec::new();
+    m.write_http(&mut buf).unwrap();
+    assert_eq!(
+        &buf[..],
+        b"GET https://public.example/ HTTP/1.1\r\n\
+          host: public.example\r\n\
+          \r\n"
+    );
+}
+
+#[test]
+fn bad_http_host() {
+    let err = Message::read_http(&mut Cursor::new(
+        b"GET https://public.example/ HTTP/1.1\r\nhost: admin.internal\r\n\r\n",
+    ))
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidField));
+}
+
+/// An HTTP/1.1 request with more than one Host field is rejected,
+/// even if the values are the same or the request target is absolute.
+#[test]
+fn multiple_http_host() {
+    for req in [
+        &b"GET /x HTTP/1.1\r\nhost: public.example\r\nhost: admin.internal\r\n\r\n"[..],
+        b"GET /x HTTP/1.1\r\nhost: public.example\r\nHost: public.example\r\n\r\n",
+        b"GET https://public.example/ HTTP/1.1\r\nhost: public.example\r\nhost: public.example\r\n\r\n",
+    ] {
+        let err = Message::read_http(&mut Cursor::new(req)).unwrap_err();
+        assert!(matches!(err, Error::InvalidField));
+    }
+}
+
+/// A BHTTP request without an authority takes the Host field,
+/// matching the name case-insensitively, but only if there is exactly one.
+#[test]
+fn multiple_bhttp_host() {
+    let mut m = Message::request(
+        b"GET".to_vec(),
+        b"https".to_vec(),
+        Vec::new(),
+        b"/".to_vec(),
+    );
+    m.put_header("Host", "public.example");
+    let mut buf = Vec::new();
+    m.write_http(&mut buf).unwrap();
+    assert_eq!(
+        &buf[..],
+        b"GET / HTTP/1.1\r\n\
+          host: public.example\r\n\
+          \r\n"
+    );
+
+    m.put_header("host", "admin.internal");
+    let err = m.write_http(&mut Vec::new()).unwrap_err();
+    assert!(matches!(err, Error::InvalidField));
+}
+
+/// A Host field that isn't just `host[:port]` is rejected.
+#[test]
+fn invalid_http_host() {
+    for host in [
+        &b"a.example/@b.example"[..],
+        b"a b",
+        b"user@a.example",
+        b"a.example/path",
+        b"a.example?q",
+        b"a.example#f",
+        b"a.example:port",
+        b"",
+    ] {
+        let mut req = b"GET /x HTTP/1.1\r\nhost: ".to_vec();
+        req.extend_from_slice(host);
+        req.extend_from_slice(b"\r\n\r\n");
+        let res = Message::read_http(&mut Cursor::new(&req[..]));
+        assert!(
+            res.is_err(),
+            "accepted host {:?}",
+            String::from_utf8_lossy(host)
+        );
+    }
+}
+
+/// A Host field is normalized when it is adopted as the authority.
+#[test]
+fn normalize_http_host() {
+    for (host, expected) in [
+        (&b"Example.COM"[..], &b"example.com"[..]),
+        (b"example.com:443", b"example.com"),
+        (b"example.com:8443", b"example.com:8443"),
+        (b"[::1]:8443", b"[::1]:8443"),
+        (b"192.0.2.1", b"192.0.2.1"),
+    ] {
+        let mut req = b"GET /x HTTP/1.1\r\nhost: ".to_vec();
+        req.extend_from_slice(host);
+        req.extend_from_slice(b"\r\n\r\n");
+        let m = Message::read_http(&mut Cursor::new(&req[..])).unwrap();
+        assert_eq!(m.control().authority(), Some(expected));
+    }
+}
+
+/// An absolute-form request target and the Host field are compared
+/// after normalization for case and port.
+#[test]
+fn equivalent_http_host() {
+    for req in [
+        &b"GET https://www.example.com:443/ HTTP/1.1\r\nhost: www.example.com:443\r\n\r\n"[..],
+        b"GET https://Example.com/ HTTP/1.1\r\nhost: Example.com\r\n\r\n",
+        b"GET https://Example.com/ HTTP/1.1\r\nhost: Example.com\r\n\r\n",
+        b"GET https://example.com/ HTTP/1.1\r\nhost: EXAMPLE.com:0443\r\n\r\n",
+    ] {
+        let m = Message::read_http(&mut Cursor::new(req)).unwrap();
+        assert!(m.control().authority().is_some());
+    }
+}
+
+/// Verify that very bad chunked encoding produces an error.
 #[test]
 fn bad_chunked() {
-    const REQUEST: &[u8] = b"POST test.example HTTP/1.1\r\n\
+    const REQUEST: &[u8] = b"POST /whatever HTTP/1.1\r\n\
+                             Host: example.com\r\n\
                              Transfer-Encoding: chunked\r\n\
                              \r\n";
 
     let e = Message::read_http(&mut Cursor::new(REQUEST)).unwrap_err();
-    assert!(matches!(e, Error::Truncated));
+    assert!(matches!(e, Error::Truncated), "{e:?}");
 }
 
 /// A chunk size that doesn't match the chunk data is an error.
@@ -442,7 +612,7 @@ fn framing_fields_not_copied() {
     m.write_http(&mut buf).unwrap();
     assert_eq!(
         &buf[..],
-        b"POST / HTTP/1.1\r\ncontent-length: 3\r\nhost: example.com\r\n\r\nabc"
+        b"POST / HTTP/1.1\r\nhost: example.com\r\ncontent-length: 3\r\n\r\nabc"
     );
 }
 
@@ -552,4 +722,34 @@ fn empty_cookie() {
     ];
     let m = Message::read_bhttp(&mut Cursor::new(REQUEST)).unwrap();
     assert_eq!(m.header().get(b"cookie"), Some(&b"a"[..]));
+}
+
+/// An informational status code cannot be the final status code of a response.
+#[test]
+#[should_panic(expected = "informational status cannot be the final status of a response")]
+fn informational_final_status() {
+    _ = Message::response(StatusCode::try_from(103_u16).unwrap());
+}
+
+/// If Content-Length overruns the input, stop before over-allocating.
+#[test]
+fn oversized_content_length() {
+    const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n\
+                              Content-Length: 9223372036854775807\r\n\
+                              \r\n";
+
+    let e = Message::read_http(&mut Cursor::new(RESPONSE)).unwrap_err();
+    assert!(matches!(e, Error::Truncated));
+}
+
+/// If a chunk size overruns the input, stop before over-allocating.
+#[test]
+fn oversized_chunk() {
+    const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n\
+                              Transfer-Encoding: chunked\r\n\
+                              \r\n\
+                              7fffffffffffffff\r\n";
+
+    let e = Message::read_http(&mut Cursor::new(RESPONSE)).unwrap_err();
+    assert!(matches!(e, Error::Truncated));
 }

@@ -1,5 +1,5 @@
 #[cfg(feature = "http")]
-use std::borrow::BorrowMut;
+use std::{borrow::BorrowMut, io::Read};
 
 #[cfg(feature = "http")]
 use crate::{Error, ReadSeek, Res};
@@ -103,4 +103,22 @@ where
     } else {
         Err(Error::Missing(CR))
     }
+}
+
+/// Read exactly `len` bytes, allocating only as the bytes arrive.
+#[cfg(feature = "http")]
+pub fn read_bytes<T, R>(r: &mut T, len: usize) -> Res<Vec<u8>>
+where
+    T: BorrowMut<R> + ?Sized,
+    R: ReadSeek + ?Sized,
+{
+    let mut buf = Vec::new();
+    let read = r
+        .borrow_mut()
+        .take(u64::try_from(len)?)
+        .read_to_end(&mut buf)?;
+    if read < len {
+        return Err(Error::Truncated);
+    }
+    Ok(buf)
 }

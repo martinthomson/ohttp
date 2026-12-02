@@ -26,6 +26,13 @@ addresses in URLs, so don't bother with those (thanks `hyper`). The server only
 serves responses to `POST` requests at a path of `/`; anything else gets 406 or
 404 status codes in response.
 
+Repeat `--kem` to advertise several keys, for example
+`--kem=xwing --kem=x25519`. The server advertises usable keys in argument
+order. The options are `x25519` (the default), `xwing`, `p256`, `p384`, and
+`p521`. Repeating a KEM creates a separate key with its own key ID. The
+server accepts up to 256 options, warns about unsupported KEMs, and exits
+if it cannot create a key for any of the requested KEMs.
+
 When it starts up the server prints a single line like this:
 
 ```

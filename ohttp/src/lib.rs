@@ -20,13 +20,7 @@ mod rh;
 #[cfg(feature = "stream")]
 pub mod stream;
 
-use std::{
-    cmp::max,
-    convert::TryFrom,
-    fmt::Write,
-    io::{Cursor, Read},
-    mem::size_of,
-};
+use std::{cmp::max, convert::TryFrom, fmt::Write, io::Cursor, mem::size_of};
 
 use byteorder::{NetworkEndian, WriteBytesExt};
 use crypto::{Decrypt, Encrypt};
@@ -185,25 +179,6 @@ impl Server {
         &self.config
     }
 
-    fn decode_request_header(&self, r: &mut Cursor<&[u8]>, label: &[u8]) -> Res<(HpkeR, Vec<u8>)> {
-        let config = self.config.decode_hpke_config(r)?;
-        let info = build_info(label, self.config.key_id, config)?;
-
-        let mut enc = vec![0; config.kem().n_enc()];
-        r.read_exact(&mut enc)?;
-
-        Ok((
-            HpkeR::new(
-                config,
-                &self.config.pk,
-                self.config.sk.as_ref().unwrap(),
-                &enc,
-                &info,
-            )?,
-            enc,
-        ))
-    }
-
     /// Remove encapsulation on a request.
     /// # Panics
     /// Not as a consequence of this code, but Rust won't know that for sure.
@@ -211,11 +186,25 @@ impl Server {
         if enc_request.len() <= REQUEST_HEADER_LEN {
             return Err(Error::Truncated);
         }
-        let mut r = Cursor::new(enc_request);
-        let (mut hpke, enc) = self.decode_request_header(&mut r, INFO_REQUEST)?;
+        let (header, payload) = enc_request.split_at(REQUEST_HEADER_LEN);
+        let config = self.config.decode_hpke_config(&mut Cursor::new(header))?;
+        let (enc, ciphertext) = payload
+            .split_at_checked(config.kem().n_enc())
+            .ok_or(Error::Truncated)?;
 
-        let request = hpke.open(&[], &enc_request[usize::try_from(r.position())?..])?;
-        Ok((request, ServerResponse::new(&hpke, &enc)?))
+        let mut info = [0; INFO_REQUEST.len() + 1 + REQUEST_HEADER_LEN];
+        info[..INFO_REQUEST.len()].copy_from_slice(INFO_REQUEST);
+        info[INFO_REQUEST.len() + 1..].copy_from_slice(header);
+        trace!("HPKE info: {}", Hex(&info));
+        let mut hpke = HpkeR::new(
+            config,
+            &self.config.pk,
+            self.config.sk.as_ref().unwrap(),
+            enc,
+            &info,
+        )?;
+        let request = hpke.open(&[], ciphertext)?;
+        Ok((request, ServerResponse::new(&hpke, enc)?))
     }
 
     /// Remove encapsulation on a streamed request.
@@ -449,6 +438,32 @@ mod test {
     }
 
     #[test]
+    fn request_response_kdf() {
+        init();
+
+        for kdf in [Kdf::HkdfSha384, Kdf::HkdfSha512] {
+            if !super::HpkeConfig::new(KEM, kdf, Aead::Aes128Gcm).supported() {
+                continue;
+            }
+
+            let symmetric = vec![SymmetricSuite::new(kdf, Aead::Aes128Gcm)];
+            let server_config = KeyConfig::new(KEY_ID, KEM, symmetric).unwrap();
+            let server = Server::new(server_config).unwrap();
+            let encoded_config = server.config().encode().unwrap();
+
+            let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
+            let (enc_request, client_response) = client.encapsulate(REQUEST).unwrap();
+
+            let (request, server_response) = server.decapsulate(&enc_request).unwrap();
+            assert_eq!(&request[..], REQUEST);
+
+            let enc_response = server_response.encapsulate(RESPONSE).unwrap();
+            let response = client_response.decapsulate(&enc_response).unwrap();
+            assert_eq!(&response[..], RESPONSE);
+        }
+    }
+
+    #[test]
     fn secrets_not_logged() {
         // Test Case 1 from <https://tools.ietf.org/html/rfc5869#appendix-A.1>,
         // with the salt split into `enc` and the response nonce.
@@ -614,7 +629,7 @@ mod test {
         assert!(client_response.decapsulate(&response).is_err());
     }
 
-    fn request_truncated(cut: usize) {
+    fn request_truncated(cut: usize) -> Res<(Vec<u8>, crate::ServerResponse)> {
         init();
 
         let server_config = make_config();
@@ -624,25 +639,27 @@ mod test {
         let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
         let (enc_request, _) = client.encapsulate(REQUEST).unwrap();
 
-        let res = server.decapsulate(&enc_request[..cut]);
-        assert_truncated(res);
+        server.decapsulate(&enc_request[..cut])
     }
 
     #[test]
     fn request_truncated_header() {
-        request_truncated(4);
+        assert!(matches!(
+            request_truncated(crate::REQUEST_HEADER_LEN),
+            Err(Error::Truncated)
+        ));
     }
 
     #[test]
     fn request_truncated_enc() {
-        // header is 7, enc is 32
-        request_truncated(24);
+        let cut = crate::REQUEST_HEADER_LEN + KEM.n_enc() - 1;
+        assert!(matches!(request_truncated(cut), Err(Error::Truncated)));
     }
 
     #[test]
     fn request_truncated_ct() {
-        // header and enc is 39, aead needs at least 16 more
-        request_truncated(42);
+        let cut = crate::REQUEST_HEADER_LEN + KEM.n_enc() + SYMMETRIC[0].aead().n_t() - 1;
+        assert_truncated(request_truncated(cut));
     }
 
     /// A request that uses a symmetric suite that is not in the server

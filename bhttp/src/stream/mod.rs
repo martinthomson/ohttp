@@ -9,19 +9,31 @@ use std::{
     task::{Context, Poll},
 };
 
-use futures::{AsyncRead, Stream, TryStreamExt, stream::unfold};
+use futures::{AsyncRead, Stream, TryStreamExt, stream::try_unfold};
 
 use crate::{
     COOKIE, ControlData, Error, Field, FieldSection, Header, InformationalResponse, Message, Mode,
     err::Res,
     parse::{COLON, is_valid_name, is_valid_value},
-    stream::{int::read_varint, replay::Replay, vec::read_vec},
+    stream::{int::read_varint, replay::Replay, vec::read_limited_vec},
 };
 mod int;
 mod replay;
 mod vec;
 
 pub use replay::DEFAULT_REPLAY_LIMIT;
+
+/// The default for [`AsyncMessage::set_max_field_section_size`].
+pub const DEFAULT_MAX_FIELD_SECTION_SIZE: usize = 1 << 16;
+
+/// The longest method that a request can have.
+const MAX_METHOD_SIZE: usize = 256;
+/// The longest scheme that a request can have.
+const MAX_SCHEME_SIZE: usize = 256;
+/// The longest authority that a request can have.
+const MAX_AUTHORITY_SIZE: usize = 1 << 10;
+/// The longest path that a request can have.
+const MAX_PATH_SIZE: usize = 1 << 14;
 
 trait AsyncReadControlData: Sized {
     async fn async_read<S: AsyncRead + Unpin>(request: bool, src: S) -> Res<Self>;
@@ -30,10 +42,18 @@ trait AsyncReadControlData: Sized {
 impl AsyncReadControlData for ControlData {
     async fn async_read<S: AsyncRead + Unpin>(request: bool, mut src: S) -> Res<Self> {
         let v = if request {
-            let method = read_vec(&mut src).await?.ok_or(Error::Truncated)?;
-            let scheme = read_vec(&mut src).await?.ok_or(Error::Truncated)?;
-            let authority = read_vec(&mut src).await?.ok_or(Error::Truncated)?;
-            let path = read_vec(&mut src).await?.ok_or(Error::Truncated)?;
+            let method = read_limited_vec(&mut src, MAX_METHOD_SIZE)
+                .await?
+                .ok_or(Error::Truncated)?;
+            let scheme = read_limited_vec(&mut src, MAX_SCHEME_SIZE)
+                .await?
+                .ok_or(Error::Truncated)?;
+            let authority = read_limited_vec(&mut src, MAX_AUTHORITY_SIZE)
+                .await?
+                .ok_or(Error::Truncated)?;
+            let path = read_limited_vec(&mut src, MAX_PATH_SIZE)
+                .await?
+                .ok_or(Error::Truncated)?;
             Self::Request {
                 method,
                 scheme,
@@ -49,19 +69,36 @@ impl AsyncReadControlData for ControlData {
 }
 
 trait AsyncReadFieldSection: Sized {
-    async fn async_read<S: AsyncRead + Unpin>(mode: Mode, src: S, allow_pseudo: bool) -> Res<Self>;
+    /// Read a field section that is no larger than `limit`.
+    /// Each field counts for its [`Field::size`], which includes a fixed overhead,
+    /// so that this bounds the number of fields as well as the bytes that they hold.
+    async fn async_read<S: AsyncRead + Unpin>(
+        mode: Mode,
+        limit: usize,
+        src: S,
+        allow_pseudo: bool,
+    ) -> Res<Self>;
 }
 
 impl AsyncReadFieldSection for FieldSection {
     async fn async_read<S: AsyncRead + Unpin>(
         mode: Mode,
+        limit: usize,
         mut src: S,
         mut allow_pseudo: bool,
     ) -> Res<Self> {
         let fields = if mode == Mode::KnownLength {
             // Known-length fields can just be read into a buffer.
-            if let Some(buf) = read_vec(&mut src).await? {
-                Self::read_bhttp_fields(mode, &mut Cursor::new(&buf[..]))?
+            if let Some(buf) = read_limited_vec(&mut src, limit).await? {
+                let fields = Self::read_bhttp_fields(mode, &mut Cursor::new(&buf[..]))?;
+                // The buffer is within the limit, but that does not count the overhead.
+                let mut remaining = limit;
+                for f in &fields {
+                    remaining = remaining
+                        .checked_sub(f.size())
+                        .ok_or(Error::LimitExceeded)?;
+                }
+                fields
             } else {
                 Vec::new()
             }
@@ -69,29 +106,36 @@ impl AsyncReadFieldSection for FieldSection {
             // The async version needs to be implemented directly.
             let mut fields: Vec<Field> = Vec::new();
             let mut cookie_index: Option<usize> = None;
+            let mut remaining = limit;
             loop {
-                if let Some(n) = read_vec(&mut src).await? {
+                if let Some(n) = read_limited_vec(&mut src, remaining).await? {
                     if n.is_empty() {
                         break fields;
                     }
-                    let mut v = read_vec(&mut src).await?.ok_or(Error::Truncated)?;
+                    let v = read_limited_vec(&mut src, remaining - n.len())
+                        .await?
+                        .ok_or(Error::Truncated)?;
                     if !is_valid_name(&n, allow_pseudo) || !is_valid_value(&v) {
                         return Err(Error::InvalidField);
                     }
                     if n[0] != COLON {
                         allow_pseudo = false;
                     }
-                    if n == COOKIE {
+                    let mut field = Field::new(n, v);
+                    remaining = remaining
+                        .checked_sub(field.size())
+                        .ok_or(Error::LimitExceeded)?;
+                    if field.name == COOKIE {
                         if let Some(i) = &cookie_index {
-                            if !v.is_empty() {
+                            if !field.value.is_empty() {
                                 fields[*i].value.extend_from_slice(b"; ");
-                                fields[*i].value.append(&mut v);
+                                fields[*i].value.append(&mut field.value);
                             }
                             continue;
                         }
                         cookie_index = Some(fields.len());
                     }
-                    fields.push(Field::new(n, v));
+                    fields.push(field);
                 } else if fields.is_empty() {
                     break fields;
                 } else {
@@ -174,6 +218,8 @@ pub struct AsyncMessage<S> {
     // The body tracks its own progress in `BodyState`,
     // so retention is turned off while reading it.
     src: Replay<S>,
+    // The limit on the size of each field section.
+    max_field_section_size: usize,
 }
 
 unsafe impl<S: Send> Send for AsyncMessage<S> {}
@@ -191,6 +237,19 @@ impl<S> AsyncMessage<S> {
     /// This limit does not apply to content, which is not retained.
     pub fn set_replay_limit(&mut self, limit: usize) {
         self.src.limit(limit);
+    }
+
+    /// Set the maximum size of a field section.
+    /// Reading a field section that is larger fails with [`Error::LimitExceeded`].
+    /// The default is [`DEFAULT_MAX_FIELD_SECTION_SIZE`].
+    ///
+    /// The limit applies to the header, the trailer, and
+    /// each informational response separately.
+    /// The size of a field section is the sum of the length of the name and value
+    /// of every field, plus 32 for each field; this is the same as in
+    /// [HTTP/3](https://datatracker.ietf.org/doc/html/rfc9114#section-4.2.2).
+    pub fn set_max_field_section_size(&mut self, max: usize) {
+        self.max_field_section_size = max;
     }
 }
 
@@ -223,10 +282,11 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
             request
         };
 
+        let limit = self.max_field_section_size;
         let control = ControlData::async_read(request, &mut self.src).await?;
         if let Some(status) = control.informational() {
             let mode = self.mode.unwrap();
-            let fields = FieldSection::async_read(mode, &mut self.src, true).await?;
+            let fields = FieldSection::async_read(mode, limit, &mut self.src, true).await?;
             self.src.commit();
             Ok(Some(InformationalResponse::new(status, fields)))
         } else {
@@ -239,6 +299,7 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
     /// Produces a stream of informational responses from a fresh message.
     /// Returns an empty stream if passed a request (or if there are no informational responses).
     /// Error values on the stream indicate failures.
+    /// The stream ends after it produces an error.
     ///
     /// There is no need to call this method to read a request, though
     /// doing so is harmless.
@@ -248,12 +309,12 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
     /// method again to get any additional informational responses or
     /// call `header()` to get the message header.
     pub fn informational(&mut self) -> impl Stream<Item = Res<InformationalResponse>> + '_ {
-        unfold(self, |this| async move {
+        try_unfold(self, |this| async move {
             if matches!(this.state, AsyncMessageState::Failed) {
                 // The error that caused the failure was already produced.
-                return None;
+                return Ok(None);
             }
-            this.next_info().await.transpose().map(|info| (info, this))
+            Ok(this.next_info().await?.map(|info| (info, this)))
         })
     }
 
@@ -275,7 +336,8 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
         if matches!(self.state, AsyncMessageState::Header(_)) {
             let mode = self.mode.unwrap();
             self.rewind()?;
-            let hfields = FieldSection::async_read(mode, &mut self.src, true).await?;
+            let limit = self.max_field_section_size;
+            let hfields = FieldSection::async_read(mode, limit, &mut self.src, true).await?;
             // Content is not retained.
             self.src.retain(false);
 
@@ -436,8 +498,9 @@ impl<S: AsyncRead + Unpin> AsyncMessage<S> {
     pub async fn trailer(&mut self) -> Res<FieldSection> {
         if matches!(self.state, AsyncMessageState::Trailer) {
             self.rewind()?;
+            let limit = self.max_field_section_size;
             let trailer =
-                FieldSection::async_read(self.mode.unwrap(), &mut self.src, false).await?;
+                FieldSection::async_read(self.mode.unwrap(), limit, &mut self.src, false).await?;
             self.src.commit();
             self.state = AsyncMessageState::Done;
             Ok(trailer)
@@ -458,6 +521,7 @@ impl AsyncReadMessage for Message {
             mode: None,
             state: AsyncMessageState::Init,
             src: Replay::new(src),
+            max_field_section_size: DEFAULT_MAX_FIELD_SECTION_SIZE,
         }
     }
 }
@@ -466,10 +530,17 @@ impl AsyncReadMessage for Message {
 mod test {
     use std::pin::pin;
 
-    use futures::{AsyncReadExt, FutureExt, TryStreamExt};
+    use futures::{AsyncReadExt, FutureExt, StreamExt, TryStreamExt};
     use sync_async::{Dribble, Stutter, SyncRead, SyncResolve, SyncTryCollect};
 
-    use crate::{Error, Message, Mode, StatusCode, stream::AsyncReadMessage};
+    use crate::{
+        Error, Message, Mode, StatusCode,
+        rw::write_vec,
+        stream::{
+            AsyncReadMessage, DEFAULT_MAX_FIELD_SECTION_SIZE, MAX_AUTHORITY_SIZE, MAX_METHOD_SIZE,
+            MAX_PATH_SIZE, MAX_SCHEME_SIZE,
+        },
+    };
 
     // Example from Section 5.1 of RFC 9292.
     const REQUEST1: &[u8] = &[
@@ -547,6 +618,30 @@ mod test {
         assert_eq!(body, [] as [u8; 0]);
         let err = pin!(msg.trailer()).sync_resolve().unwrap_err();
         assert!(matches!(err, Error::InvalidField));
+    }
+
+    /// The stream of informational responses ends after an error,
+    /// even if the caller keeps polling it.
+    #[test]
+    fn informational_error() {
+        fn validate_error(mut buf: &[u8], info_count: usize) {
+            let mut msg = Message::async_read(&mut buf);
+            // `take()` stops this from running forever if the stream doesn't end.
+            let stream = msg.informational().take(info_count + 2);
+            let items = pin!(stream.collect::<Vec<_>>()).sync_resolve();
+            assert_eq!(items.len(), info_count + 1);
+            assert!(items[..info_count].iter().all(Result::is_ok));
+            assert!(matches!(items[info_count], Err(Error::Truncated)));
+        }
+
+        // An empty message.
+        validate_error(&[], 0);
+        // A response that is truncated in the middle of the status code.
+        validate_error(&[1, 64], 0);
+        // A request that is truncated in the control data.
+        validate_error(&REQUEST1[..3], 0);
+        // Any informational responses that precede the error are still produced.
+        validate_error(&[1, 64, 103, 0, 64], 1);
     }
 
     #[test]
@@ -645,6 +740,138 @@ mod test {
 
         let trailer = msg.trailer().now_or_never().expect("not pending").unwrap();
         assert!(trailer.is_empty());
+    }
+
+    /// A field section with `count` fields that have a name of "x" and an empty value.
+    fn small_fields(mode: Mode, count: usize) -> Vec<u8> {
+        const FIELD: &[u8] = b"\x01x\x00";
+        let mut buf = Vec::with_capacity(count * FIELD.len() + 8);
+        if mode == Mode::KnownLength {
+            crate::rw::write_varint(u64::try_from(count * FIELD.len()).unwrap(), &mut buf).unwrap();
+        }
+        buf.extend(std::iter::repeat_n(FIELD, count).flatten());
+        if mode == Mode::IndeterminateLength {
+            buf.push(0);
+        }
+        buf
+    }
+
+    #[test]
+    fn field_section_limit() {
+        // Each field counts for 1 (the name) plus an overhead of 32.
+        const COUNT: usize = 100;
+        const SIZE: usize = COUNT * 33;
+
+        for mode in [Mode::KnownLength, Mode::IndeterminateLength] {
+            let mut buf = vec![mode.response_code(), 0x40, 200];
+            buf.extend_from_slice(&small_fields(mode, COUNT));
+
+            let mut msg = Message::async_read(&buf[..]);
+            msg.set_max_field_section_size(SIZE);
+            let hdr = pin!(msg.header()).sync_resolve().unwrap();
+            assert_eq!(hdr.len(), COUNT);
+
+            let mut msg = Message::async_read(&buf[..]);
+            msg.set_max_field_section_size(SIZE - 1);
+            let res = pin!(msg.header()).sync_resolve();
+            assert!(matches!(res, Err(Error::LimitExceeded)));
+
+            // The default limit applies if none is set.
+            let count = DEFAULT_MAX_FIELD_SECTION_SIZE / 33 + 1;
+            buf.truncate(3);
+            buf.extend_from_slice(&small_fields(mode, count));
+            let mut msg = Message::async_read(&buf[..]);
+            let res = pin!(msg.header()).sync_resolve();
+            assert!(matches!(res, Err(Error::LimitExceeded)));
+        }
+    }
+
+    #[test]
+    fn informational_and_trailer_limit() {
+        for mode in [Mode::KnownLength, Mode::IndeterminateLength] {
+            let fields = small_fields(mode, 2);
+
+            // An informational response is limited, whether it is read or skipped.
+            let mut buf = vec![mode.response_code(), 0x40, 100];
+            buf.extend_from_slice(&fields);
+            let mut msg = Message::async_read(&buf[..]);
+            msg.set_max_field_section_size(65);
+            let res = msg.informational().sync_collect::<Vec<_>>();
+            assert!(matches!(res, Err(Error::LimitExceeded)));
+            let mut msg = Message::async_read(&buf[..]);
+            msg.set_max_field_section_size(65);
+            let res = pin!(msg.header()).sync_resolve();
+            assert!(matches!(res, Err(Error::LimitExceeded)));
+
+            // A response with an empty header, no content, and a trailer.
+            let mut buf = vec![mode.response_code(), 0x40, 200, 0, 0];
+            buf.extend_from_slice(&fields);
+            let mut msg = Message::async_read(&buf[..]);
+            msg.set_max_field_section_size(65);
+            let hdr = pin!(msg.header()).sync_resolve().unwrap();
+            assert!(hdr.is_empty());
+            let body = pin!(msg.body().unwrap()).sync_read_to_end();
+            assert_eq!(body, [] as [u8; 0]);
+            let res = pin!(msg.trailer()).sync_resolve();
+            assert!(matches!(res, Err(Error::LimitExceeded)));
+        }
+    }
+
+    #[test]
+    fn field_limit() {
+        // An indeterminate-length response with a header field that has a value of 2^62-1 bytes,
+        // then the same with the name, then as the length of a known-length field section.
+        // None of these are read.
+        const VALUE: &[u8] = &[
+            3, 0x40, 200, 1, 0x78, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ];
+        const NAME: &[u8] = &[3, 0x40, 200, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        const SECTION: &[u8] = &[1, 0x40, 200, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        for mut buf in [VALUE, NAME, SECTION] {
+            let mut msg = Message::async_read(&mut buf);
+            let res = pin!(msg.header()).sync_resolve();
+            assert!(matches!(res, Err(Error::LimitExceeded)));
+        }
+    }
+
+    #[test]
+    fn control_data_limits() {
+        /// Encode a known-length request with the given control data and an empty header.
+        fn request(control: [&[u8]; 4]) -> Vec<u8> {
+            let mut buf = vec![0];
+            for v in control {
+                write_vec(v, &mut buf).unwrap();
+            }
+            buf.push(0);
+            buf
+        }
+
+        let limits = [
+            MAX_METHOD_SIZE,
+            MAX_SCHEME_SIZE,
+            MAX_AUTHORITY_SIZE,
+            MAX_PATH_SIZE,
+        ];
+        for (i, &limit) in limits.iter().enumerate() {
+            let mut control: [&[u8]; 4] = [b"GET", b"https", b"example.com", b"/"];
+
+            let long = vec![b'a'; limit];
+            control[i] = &long;
+            let buf = request(control);
+            let mut msg = Message::async_read(&buf[..]);
+            let hdr = pin!(msg.header()).sync_resolve().unwrap();
+            assert_eq!(
+                hdr.control(),
+                &(control[0], control[1], control[2], control[3])
+            );
+
+            let too_long = vec![b'a'; limit + 1];
+            control[i] = &too_long;
+            let buf = request(control);
+            let mut msg = Message::async_read(&buf[..]);
+            let res = pin!(msg.header()).sync_resolve();
+            assert!(matches!(res, Err(Error::LimitExceeded)));
+        }
     }
 
     /// This test is crazy.  It reads a byte at a time and checks the state constantly.
