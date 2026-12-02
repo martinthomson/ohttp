@@ -1,15 +1,11 @@
-use std::{
-    convert::{TryFrom, TryInto},
-    mem,
-    os::raw::c_int,
-};
+use std::{mem, os::raw::c_int};
 
 use log::trace;
 
 use super::{
     err::secstatus_to_res,
     p11::{
-        Item, SymKey,
+        Item, SymKey, c_int_len,
         sys::{
             self, CK_ATTRIBUTE_TYPE, CK_GENERATOR_FUNCTION, CK_MECHANISM_TYPE, CKA_DECRYPT,
             CKA_ENCRYPT, CKA_NSS_MESSAGE, CKG_GENERATE_COUNTER_XOR, CKG_NO_GENERATE, CKM_AES_GCM,
@@ -33,15 +29,6 @@ const COUNTER_LEN: usize = mem::size_of::<SequenceNumber>();
 const TAG_LEN: usize = 16;
 
 pub type SequenceNumber = u64;
-
-/// All the lengths used by `PK11_AEADOp` are signed.  This converts to that.
-fn c_int_len<T>(l: T) -> c_int
-where
-    T: TryInto<c_int>,
-    T::Error: std::error::Error,
-{
-    l.try_into().unwrap()
-}
 
 unsafe fn destroy_aead_context(ctx: *mut PK11Context) {
     unsafe {
@@ -132,26 +119,29 @@ impl Aead {
 
     fn do_open(ctx: &Context, aad: &[u8], ct: &[u8], nonce: &mut [u8], gfun: u32) -> Res<Vec<u8>> {
         let pt_expected = ct.len().checked_sub(TAG_LEN).ok_or(Error::Truncated)?;
-        let maxout = c_int::try_from(ct.len()).map_err(|_| Error::Internal)?;
-        let aad_len = c_int::try_from(aad.len()).map_err(|_| Error::Internal)?;
-        let input_len = maxout - c_int_len(TAG_LEN);
-        let mut tag = <[u8; TAG_LEN]>::try_from(&ct[pt_expected..])?;
+        let maxout = c_int_len(ct.len())?;
+        let aad_len = c_int_len(aad.len())?;
+        let nonce_len = c_int_len(nonce.len())?;
+        let tag_len = c_int_len(TAG_LEN)?;
+        let input_len = maxout - tag_len;
+        let mut tag = [0; TAG_LEN];
+        tag.copy_from_slice(&ct[pt_expected..]);
         let mut pt = vec![0; ct.len()]; // NSS needs more space than it uses for plaintext.
         let mut pt_len: c_int = 0;
         secstatus_to_res(unsafe {
             PK11_AEADOp(
                 ctx.ptr(),
                 CK_GENERATOR_FUNCTION::from(gfun),
-                c_int_len(NONCE_LEN - COUNTER_LEN), // Fixed portion of the nonce.
+                c_int_len(NONCE_LEN - COUNTER_LEN)?, // Fixed portion of the nonce.
                 nonce.as_mut_ptr(),
-                c_int_len(nonce.len()),
+                nonce_len,
                 aad.as_ptr(),
                 aad_len,
                 pt.as_mut_ptr(),
                 &raw mut pt_len,
                 maxout,
                 tag.as_mut_ptr(),
-                c_int_len(TAG_LEN),
+                tag_len,
                 ct.as_ptr(),
                 input_len,
             )
@@ -200,34 +190,36 @@ impl Encrypt for Aead {
         // Even though we give the operation a separate buffer for the tag,
         // reserve the capacity on allocation.
         let size = pt.len().checked_add(TAG_LEN).ok_or(Error::Internal)?;
-        let maxout = c_int::try_from(size).map_err(|_| Error::Internal)?;
-        let aad_len = c_int::try_from(aad.len()).map_err(|_| Error::Internal)?;
+        let maxout = c_int_len(size)?;
+        let aad_len = c_int_len(aad.len())?;
+        let tag_len = c_int_len(TAG_LEN)?;
+        let input_len = maxout - tag_len;
         let mut ct = vec![0; size];
         let mut ct_len: c_int = 0;
-        let mut tag = vec![0; TAG_LEN];
+        let mut tag = [0; TAG_LEN];
         secstatus_to_res(unsafe {
             PK11_AEADOp(
                 self.ctx.ptr(),
                 CK_GENERATOR_FUNCTION::from(CKG_GENERATE_COUNTER_XOR),
-                c_int_len(NONCE_LEN - COUNTER_LEN), // Fixed portion of the nonce.
+                c_int_len(NONCE_LEN - COUNTER_LEN)?, // Fixed portion of the nonce.
                 nonce.as_mut_ptr(),
-                c_int_len(nonce.len()),
+                c_int_len(nonce.len())?,
                 aad.as_ptr(),
                 aad_len,
                 ct.as_mut_ptr(),
                 &raw mut ct_len,
                 maxout,
                 tag.as_mut_ptr(),
-                c_int_len(tag.len()),
+                tag_len,
                 pt.as_ptr(),
-                c_int_len(pt.len()),
+                input_len,
             )
         })?;
-        if ct_len != c_int_len(pt.len()) {
+        if ct_len != input_len {
             return Err(Error::Internal);
         }
         ct.truncate(pt.len());
-        ct.append(&mut tag);
+        ct.extend_from_slice(&tag);
         Ok(ct)
     }
 
