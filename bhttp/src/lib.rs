@@ -1036,7 +1036,6 @@ impl Message {
 
     /// Read an HTTP/1.1 message.
     #[cfg(feature = "http")]
-    #[allow(clippy::read_zero_byte_vec)] // https://github.com/rust-lang/rust-clippy/issues/9274
     pub fn read_http<T, R>(r: &mut T) -> Res<Self>
     where
         T: BorrowMut<R> + ?Sized,
