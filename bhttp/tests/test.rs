@@ -723,3 +723,10 @@ fn empty_cookie() {
     let m = Message::read_bhttp(&mut Cursor::new(REQUEST)).unwrap();
     assert_eq!(m.header().get(b"cookie"), Some(&b"a"[..]));
 }
+
+/// An informational status code cannot be the final status code of a response.
+#[test]
+#[should_panic(expected = "informational status cannot be the final status of a response")]
+fn informational_final_status() {
+    _ = Message::response(StatusCode::try_from(103_u16).unwrap());
+}

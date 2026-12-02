@@ -920,8 +920,16 @@ impl Message {
     }
 
     /// Construct a minimal response message.
+    ///
+    /// # Panics
+    /// If `status` is informational (1xx),
+    /// as that cannot be the final status code of a response.
     #[must_use]
     pub fn response(status: StatusCode) -> Self {
+        assert!(
+            !status.informational(),
+            "informational status cannot be the final status of a response"
+        );
         Self {
             informational: Vec::new(),
             header: Header::from(ControlData::Response(status)),
