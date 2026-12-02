@@ -20,13 +20,7 @@ mod rh;
 #[cfg(feature = "stream")]
 pub mod stream;
 
-use std::{
-    cmp::max,
-    convert::TryFrom,
-    fmt::Write,
-    io::{Cursor, Read},
-    mem::size_of,
-};
+use std::{cmp::max, convert::TryFrom, fmt::Write, io::Cursor, mem::size_of};
 
 use byteorder::{NetworkEndian, WriteBytesExt};
 use crypto::{Decrypt, Encrypt};
@@ -193,13 +187,9 @@ impl Server {
         }
         let (header, payload) = enc_request.split_at(REQUEST_HEADER_LEN);
         let config = self.config.decode_hpke_config(&mut Cursor::new(header))?;
-        let (enc, ciphertext) =
-            payload
-                .split_at_checked(config.kem().n_enc())
-                .ok_or_else(|| {
-                    // Preserve the EOF diagnostic without copying the truncated key.
-                    Cursor::new([]).read_exact(&mut [0]).unwrap_err()
-                })?;
+        let (enc, ciphertext) = payload
+            .split_at_checked(config.kem().n_enc())
+            .ok_or(Error::Truncated)?;
 
         let mut info = [0; INFO_REQUEST.len() + 1 + REQUEST_HEADER_LEN];
         info[..INFO_REQUEST.len()].copy_from_slice(INFO_REQUEST);
@@ -373,12 +363,7 @@ impl<T: AsRef<[u8]> + ?Sized> std::fmt::Display for Hex<'_, T> {
 
 #[cfg(all(test, feature = "client", feature = "server"))]
 mod test {
-    use std::{
-        cell::RefCell,
-        fmt::Debug,
-        io::{Cursor, ErrorKind, Read},
-        sync::Once,
-    };
+    use std::{cell::RefCell, fmt::Debug, io::ErrorKind, sync::Once};
 
     use log::{LevelFilter, Log, Metadata, Record, trace};
 
@@ -641,18 +626,13 @@ mod test {
     #[test]
     fn request_truncated_enc() {
         let cut = crate::REQUEST_HEADER_LEN + KEM.n_enc() - 1;
-        let Error::Io(error) = request_truncated(cut).unwrap_err() else {
-            panic!("expected an I/O error for a truncated encapsulated key");
-        };
-        let eof = Cursor::new([]).read_exact(&mut [0]).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
-        assert_eq!(format!("{error:?}"), format!("{eof:?}"));
+        assert!(matches!(request_truncated(cut), Err(Error::Truncated)));
     }
 
     #[test]
     fn request_truncated_ct() {
-        // header and enc is 39, aead needs at least 16 more
-        assert_truncated(request_truncated(42));
+        let cut = crate::REQUEST_HEADER_LEN + KEM.n_enc() + SYMMETRIC[0].aead().n_t() - 1;
+        assert_truncated(request_truncated(cut));
     }
 
     /// A request that uses a symmetric suite that is not in the server
