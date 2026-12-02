@@ -130,7 +130,7 @@ impl ClientRequest {
     /// Encapsulate a request.  This consumes this object.
     /// This produces a response handler and the bytes of an encapsulated request.
     pub fn encapsulate(self, request: &[u8]) -> Res<(Vec<u8>, ClientResponse)> {
-        let ciphertext_len = ciphertext_len(self.config.aead(), request.len())?;
+        let ciphertext_len = self.config.ciphertext_len(request.len())?;
         // Build the info, which contains the message header.
         let info = build_info(INFO_REQUEST, self.key_id, self.config)?;
         let mut hpke = HpkeS::new(self.config, &self.pk, &info)?;
@@ -223,15 +223,6 @@ impl Server {
     pub fn decapsulate_stream<S>(self, src: S) -> ServerRequestStream<S> {
         ServerRequestStream::new(self.config, src)
     }
-}
-
-fn ciphertext_len(aead: AeadId, plaintext_len: usize) -> Res<usize> {
-    let len = plaintext_len
-        .checked_add(aead.n_t())
-        .ok_or(Error::Internal)?;
-    #[cfg(feature = "nss")]
-    std::ffi::c_int::try_from(len).map_err(|_| Error::Internal)?;
-    Ok(len)
 }
 
 fn entropy(config: HpkeConfig) -> usize {
@@ -635,15 +626,6 @@ mod test {
 
         let res = server.decapsulate(&enc_request[..cut]);
         assert_truncated(res);
-    }
-
-    #[cfg(feature = "nss")]
-    #[test]
-    fn ciphertext_length_limit() {
-        let aead = Aead::Aes128Gcm;
-        let max = usize::try_from(std::ffi::c_int::MAX).unwrap();
-        assert_eq!(super::ciphertext_len(aead, max - aead.n_t()).unwrap(), max);
-        assert!(super::ciphertext_len(aead, max - aead.n_t() + 1).is_err());
     }
 
     #[test]
