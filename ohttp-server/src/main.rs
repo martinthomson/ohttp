@@ -56,7 +56,7 @@ struct Args {
     #[structopt(long, short = "n", alias = "indefinite")]
     indeterminate: bool,
 
-    /// Advertise one key per KEM, in argument order.
+    /// Advertise a key for each supported option, in argument order.
     #[structopt(long = "kem", number_of_values = 1, parse(try_from_str = parse_kem), default_value = "x25519")]
     kems: Vec<Kem>,
 
@@ -71,16 +71,12 @@ struct Args {
 
 impl Args {
     fn servers(&self) -> Res<Vec<OhttpServer>> {
-        let kems = self.kems.as_slice();
-        if let Some((_, kem)) = kems
-            .iter()
-            .enumerate()
-            .find(|(i, kem)| kems[..*i].contains(kem))
-        {
-            return Err(format!("duplicate KEM {kem:?}").into());
+        let max_keys = usize::from(u8::MAX) + 1;
+        if self.kems.len() > max_keys {
+            return Err(format!("at most {max_keys} --kem options are allowed").into());
         }
         let mut servers = Vec::new();
-        for &kem in kems {
+        for &kem in &self.kems {
             let key_id = u8::try_from(servers.len())?;
             match new_server(key_id, kem) {
                 Ok(server) => servers.push(server),
@@ -246,9 +242,16 @@ mod tests {
         assert!(matches!(indeterminate.mode(), Mode::IndeterminateLength));
         let unknown = Args::from_iter_safe(["ohttp-server", "--kem=unknown"]);
         assert!(unknown.is_err());
-        let duplicate =
-            Args::from_iter_safe(["ohttp-server", "--kem=x25519", "--kem=x25519"]).unwrap();
-        assert!(duplicate.servers().is_err());
+    }
+
+    #[test]
+    fn too_many_kem_options() {
+        let flags = std::iter::once("ohttp-server").chain(std::iter::repeat_n(
+            "--kem=x25519",
+            usize::from(u8::MAX) + 2,
+        ));
+        let args = Args::from_iter_safe(flags).unwrap();
+        assert!(args.servers().is_err());
     }
 
     #[tokio::test]
@@ -277,6 +280,7 @@ mod tests {
             &[X25519],
             &[X_WING, X25519],
             &[X25519, X_WING],
+            &[X25519, X25519],
             &OPTIONS,
         ];
 
