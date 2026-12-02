@@ -730,3 +730,26 @@ fn empty_cookie() {
 fn informational_final_status() {
     _ = Message::response(StatusCode::try_from(103_u16).unwrap());
 }
+
+/// If Content-Length overruns the input, stop before over-allocating.
+#[test]
+fn oversized_content_length() {
+    const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n\
+                              Content-Length: 9223372036854775807\r\n\
+                              \r\n";
+
+    let e = Message::read_http(&mut Cursor::new(RESPONSE)).unwrap_err();
+    assert!(matches!(e, Error::Truncated));
+}
+
+/// If a chunk size overruns the input, stop before over-allocating.
+#[test]
+fn oversized_chunk() {
+    const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n\
+                              Transfer-Encoding: chunked\r\n\
+                              \r\n\
+                              7fffffffffffffff\r\n";
+
+    let e = Message::read_http(&mut Cursor::new(RESPONSE)).unwrap_err();
+    assert!(matches!(e, Error::Truncated));
+}

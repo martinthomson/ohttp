@@ -22,7 +22,7 @@ pub use err::Error;
 use err::Res;
 use parse::{COLON, COMMA, index_of, trim_ows};
 #[cfg(feature = "http")]
-use parse::{CR, SEMICOLON, SLASH, SP, downcase, is_ows, read_line, split_at};
+use parse::{CR, SEMICOLON, SLASH, SP, downcase, is_ows, read_bytes, read_line, split_at};
 use rw::{read_varint, read_vec, write_len, write_varint, write_vec};
 
 use crate::parse::{is_valid_name, is_valid_value};
@@ -1034,8 +1034,7 @@ impl Message {
             if count == 0 {
                 return Ok(content);
             }
-            let mut buf = vec![0; count];
-            r.borrow_mut().read_exact(&mut buf)?;
+            let mut buf = read_bytes(r, count)?;
             if !read_line(r)?.is_empty() {
                 return Err(Error::Missing(CR));
             }
@@ -1103,10 +1102,7 @@ impl Message {
             if let Some(cl) = hfields.get(CONTENT_LENGTH) {
                 let cl_str = String::from_utf8(Vec::from(cl))?;
                 let cl_int = cl_str.parse::<usize>()?;
-                if cl_int > 0 {
-                    content.resize(cl_int, 0);
-                    r.borrow_mut().read_exact(&mut content)?;
-                }
+                content = read_bytes(r, cl_int)?;
             } else {
                 // Note that for a request, the spec states that the content is
                 // empty, but this just reads all input like for a response.
