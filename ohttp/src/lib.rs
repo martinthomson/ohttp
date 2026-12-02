@@ -756,7 +756,6 @@ mod test {
         }
     }
 
-    #[cfg(feature = "rust-hpke")]
     #[test]
     fn request_from_config_list_respects_kem_preference() {
         init();
@@ -767,9 +766,19 @@ mod test {
             (KEY_ID + 3, Kem::P384Sha384),
             (KEY_ID + 4, Kem::P521Sha512),
         ]
-        .map(|(id, kem)| KeyConfig::new(id, kem, SYMMETRIC.to_vec()).unwrap());
+        .into_iter()
+        .filter(|&(_, kem)| HpkeConfig::new(kem, Kdf::HkdfSha256, Aead::Aes128Gcm).supported())
+        .filter_map(
+            |(id, kem)| match KeyConfig::new(id, kem, SYMMETRIC.to_vec()) {
+                Ok(config) => Some(config),
+                // A provider can support a KEM for sending without generating its keys.
+                Err(Error::Unsupported) => None,
+                Err(error) => panic!("failed to generate key for {kem:?}: {error}"),
+            },
+        )
+        .collect::<Vec<_>>();
 
-        for (preferred, other) in configs.iter().zip(&configs[1..]) {
+        for (preferred, other) in configs.iter().zip(configs.iter().skip(1)) {
             for entries in [[preferred, other], [other, preferred]] {
                 let encoded = KeyConfig::encode_list(&entries).unwrap();
                 assert_eq!(selected_config(&encoded), (preferred.key_id, preferred.kem));
@@ -780,12 +789,7 @@ mod test {
     #[test]
     fn request_from_config_list_skips_unsupported_suites() {
         init();
-        let kem = if cfg!(feature = "rust-hpke") {
-            Kem::XWing
-        } else {
-            KEM
-        };
-        let unusable = KeyConfig::new(KEY_ID + 1, kem, SYMMETRIC.to_vec()).unwrap();
+        let unusable = KeyConfig::new(KEY_ID + 1, KEM, SYMMETRIC.to_vec()).unwrap();
         let mut encoded = KeyConfig::encode_list(&[unusable]).unwrap();
         let suites_start = encoded.len() - SYMMETRIC.len() * size_of::<[u16; 2]>();
         encoded[suites_start..].fill(0);
