@@ -119,8 +119,12 @@ impl ClientRequest {
     /// from the first supported configuration.
     /// See `KeyConfig::decode_list` for the structure details.
     pub fn from_encoded_config_list(encoded_config_list: &[u8]) -> Res<Self> {
-        let configs = KeyConfig::decode_list(encoded_config_list)?;
-        if let Some(mut config) = configs.into_iter().next() {
+        // Only the first supported configuration is used.
+        let mut selected = None;
+        KeyConfig::decode_each(encoded_config_list, |config| {
+            selected.get_or_insert(config);
+        })?;
+        if let Some(mut config) = selected {
             Self::from_config(&mut config)
         } else {
             Err(Error::Unsupported)
@@ -724,5 +728,27 @@ mod test {
 
         let response = client_response.decapsulate(&enc_response).unwrap();
         assert_eq!(&response[..], RESPONSE);
+    }
+
+    /// Unsupported configurations in a list are skipped, but a bad list is an error.
+    #[test]
+    fn request_from_config_list_unsupported() {
+        const UNSUPPORTED: &[u8] = &[0, 3, 0, 0, 0];
+
+        init();
+
+        let server = Server::new(make_config()).unwrap();
+        let mut encoded_config_list = Vec::from(UNSUPPORTED);
+        encoded_config_list.extend(KeyConfig::encode_list(&[server.config()]).unwrap());
+        encoded_config_list.extend_from_slice(UNSUPPORTED);
+
+        let client = ClientRequest::from_encoded_config_list(&encoded_config_list).unwrap();
+        let (enc_request, _) = client.encapsulate(REQUEST).unwrap();
+        let (request, _) = server.decapsulate(&enc_request).unwrap();
+        assert_eq!(&request[..], REQUEST);
+
+        encoded_config_list.push(0);
+        let res = ClientRequest::from_encoded_config_list(&encoded_config_list);
+        assert!(matches!(res, Err(Error::Io(_))));
     }
 }

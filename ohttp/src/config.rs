@@ -229,13 +229,11 @@ impl KeyConfig {
         })
     }
 
-    /// Decode a list of key configurations.
-    /// This only returns the valid and supported key configurations;
-    /// unsupported configurations are dropped silently.
-    pub fn decode_list(encoded_list: &[u8]) -> Res<Vec<Self>> {
+    /// Decode a list of key configurations, passing each to `f`.
+    /// Unsupported configurations are dropped silently.
+    pub fn decode_each(encoded_list: &[u8], mut f: impl FnMut(Self)) -> Res<()> {
         let end_position = u64::try_from(encoded_list.len())?;
         let mut r = Cursor::new(encoded_list);
-        let mut configs = Vec::new();
         loop {
             if r.position() == end_position {
                 break;
@@ -248,11 +246,20 @@ impl KeyConfig {
             let res = Self::decode(&buf[..len]);
             r.consume(len);
             match res {
-                Ok(config) => configs.push(config),
+                Ok(config) => f(config),
                 Err(Error::Unsupported) => {}
                 Err(e) => return Err(e),
             }
         }
+        Ok(())
+    }
+
+    /// Decode a list of key configurations.
+    /// This only returns the valid and supported key configurations;
+    /// unsupported configurations are dropped silently.
+    pub fn decode_list(encoded_list: &[u8]) -> Res<Vec<Self>> {
+        let mut configs = Vec::new();
+        Self::decode_each(encoded_list, |config| configs.push(config))?;
         Ok(configs)
     }
 
@@ -383,6 +390,16 @@ mod test {
         // And then with an extra byte at the end.
         x25519.push(0);
         assert!(matches!(KeyConfig::decode(&x25519), Err(Error::Format)));
+    }
+
+    /// A decoded configuration isn't much larger than its encoding, so nor is a decoded list.
+    #[test]
+    fn key_config_size() {
+        init();
+
+        let config = KeyConfig::new(KEY_ID, KEM, Vec::from(SYMMETRIC)).unwrap();
+        let encoded = config.encode().unwrap();
+        assert!(size_of::<KeyConfig>() <= 2 * encoded.len());
     }
 
     /// Truncate the KDF+AEAD list badly.
