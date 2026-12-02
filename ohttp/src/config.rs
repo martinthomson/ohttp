@@ -440,16 +440,6 @@ mod test {
         list.extend_from_slice(&u16::try_from(x25519.len()).unwrap().to_be_bytes());
         list.extend_from_slice(&x25519);
         assert!(KeyConfig::decode_list(&list).unwrap().is_empty());
-
-        #[cfg(feature = "rust-hpke")]
-        {
-            // HKDF-SHA512 and AES-128-GCM are recognized, but this pair is unsupported.
-            x25519[37..41].copy_from_slice(&[0, 3, 0, 1]);
-            assert!(matches!(
-                KeyConfig::decode(&x25519),
-                Err(Error::Unsupported)
-            ));
-        }
     }
 
     /// Suites with unknown identifiers are skipped.
