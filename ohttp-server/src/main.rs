@@ -36,7 +36,12 @@ fn parse_kem(value: &str) -> Result<Kem, String> {
     match value {
         "x25519" => Ok(Kem::X25519Sha256),
         "xwing" => Ok(Kem::XWing),
-        _ => Err(format!("unknown KEM {value:?}, expected x25519 or xwing")),
+        "p256" => Ok(Kem::P256Sha256),
+        "p384" => Ok(Kem::P384Sha384),
+        "p521" => Ok(Kem::P521Sha512),
+        _ => Err(format!(
+            "unknown KEM {value:?}, expected x25519, xwing, p256, p384, or p521"
+        )),
     }
 }
 
@@ -74,14 +79,21 @@ impl Args {
         {
             return Err(format!("duplicate KEM {kem:?}").into());
         }
-        #[cfg(feature = "nss")]
-        if kems.contains(&Kem::XWing) {
-            return Err("--kem=xwing requires rust-hpke".into());
+        let mut servers = Vec::new();
+        for &kem in kems {
+            let key_id = u8::try_from(servers.len())?;
+            match new_server(key_id, kem) {
+                Ok(server) => servers.push(server),
+                Err(ohttp::Error::Unsupported) => {
+                    eprintln!("Warning: skipping unsupported KEM {kem:?}");
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
-        kems.iter()
-            .enumerate()
-            .map(|(index, &kem)| new_server(u8::try_from(index)?, kem))
-            .collect()
+        if servers.is_empty() {
+            return Err("no supported KEMs requested".into());
+        }
+        Ok(servers)
     }
 
     fn mode(&self) -> Mode {
@@ -151,7 +163,7 @@ fn with_ohttp(
     warp::any().map(move || Arc::clone(&ohttp))
 }
 
-fn new_server(key_id: u8, kem: Kem) -> Res<OhttpServer> {
+fn new_server(key_id: u8, kem: Kem) -> Result<OhttpServer, ohttp::Error> {
     let config = KeyConfig::new(
         key_id,
         kem,
@@ -160,7 +172,7 @@ fn new_server(key_id: u8, kem: Kem) -> Res<OhttpServer> {
             SymmetricSuite::new(Kdf::HkdfSha256, Aead::ChaCha20Poly1305),
         ],
     )?;
-    Ok(OhttpServer::new(config)?)
+    OhttpServer::new(config)
 }
 
 fn gateway_filter(
@@ -221,7 +233,7 @@ mod tests {
 
     use super::{
         Args, Cursor, Kem, KeyConfig, Message, Mode, OhttpServer, StatusCode, StructOpt,
-        gateway_filter,
+        gateway_filter, new_server,
     };
 
     #[test]
@@ -237,26 +249,36 @@ mod tests {
         let duplicate =
             Args::from_iter_safe(["ohttp-server", "--kem=x25519", "--kem=x25519"]).unwrap();
         assert!(duplicate.servers().is_err());
-        #[cfg(feature = "nss")]
-        assert!(
-            Args::from_iter_safe(["ohttp-server", "--kem=xwing"])
-                .unwrap()
-                .servers()
-                .is_err()
-        );
     }
 
     #[tokio::test]
     async fn gateway_routes_each_advertised_key() {
         const X_WING: (&str, Kem) = ("--kem=xwing", Kem::XWing);
         const X25519: (&str, Kem) = ("--kem=x25519", Kem::X25519Sha256);
+        const OPTIONS: [(&str, Kem); 5] = [
+            X_WING,
+            X25519,
+            ("--kem=p256", Kem::P256Sha256),
+            ("--kem=p384", Kem::P384Sha384),
+            ("--kem=p521", Kem::P521Sha512),
+        ];
 
         ohttp::init();
-        let orders: &[&[(&str, Kem)]] = if cfg!(feature = "rust-hpke") {
-            &[&[X_WING], &[X25519], &[X_WING, X25519], &[X25519, X_WING]]
-        } else {
-            &[&[X25519]]
-        };
+        let supported: Vec<_> = OPTIONS
+            .into_iter()
+            .filter_map(|(_, kem)| match new_server(0, kem) {
+                Ok(_) => Some(kem),
+                Err(ohttp::Error::Unsupported) => None,
+                Err(error) => panic!("failed to create a key for {kem:?}: {error}"),
+            })
+            .collect();
+        let orders: &[&[(&str, Kem)]] = &[
+            &[X_WING],
+            &[X25519],
+            &[X_WING, X25519],
+            &[X25519, X_WING],
+            &OPTIONS,
+        ];
 
         let message = Message::read_http(&mut Cursor::new(
             b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n\r\ntest",
@@ -271,16 +293,26 @@ mod tests {
         for &order in orders {
             let flags = std::iter::once("ohttp-server").chain(order.iter().map(|&(flag, _)| flag));
             let args = Args::from_iter_safe(flags).unwrap();
-            let servers = args.servers().unwrap();
+            let expected_kems: Vec<_> = order
+                .iter()
+                .map(|&(_, kem)| kem)
+                .filter(|kem| supported.contains(kem))
+                .collect();
+            let servers = args.servers();
+            if expected_kems.is_empty() {
+                assert!(servers.is_err());
+                continue;
+            }
+            let servers = servers.unwrap();
             let list = KeyConfig::encode_list(
                 &servers.iter().map(OhttpServer::config).collect::<Vec<_>>(),
             )
             .unwrap();
             let configs = KeyConfig::decode_list(&list).unwrap();
-            assert_eq!(configs.len(), order.len());
+            assert_eq!(configs.len(), expected_kems.len());
             let server = gateway_filter(servers, Mode::KnownLength);
 
-            for (index, (config, &(_, kem))) in configs.iter().zip(order).enumerate() {
+            for (index, (config, kem)) in configs.iter().zip(expected_kems).enumerate() {
                 let client = ClientRequest::from_encoded_config(&config.encode().unwrap()).unwrap();
                 let (request, response) = client.encapsulate(&wire).unwrap();
                 assert_eq!(request[0], u8::try_from(index).unwrap());
