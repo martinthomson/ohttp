@@ -28,6 +28,9 @@ pub enum Error {
     LimitExceeded,
     #[error("a field or line was missing a necessary character 0x{0:x}")]
     Missing(u8),
+    #[cfg(feature = "http")]
+    #[error("a request was missing a Host header field")]
+    MissingHost,
     #[error("a URL was missing a key component")]
     MissingUrlComponent,
     #[error("an obs-fold line was the first line of a field section")]
