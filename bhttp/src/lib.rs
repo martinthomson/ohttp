@@ -117,6 +117,22 @@ pub enum Mode {
     IndeterminateLength,
 }
 
+impl Mode {
+    fn request_code(self) -> u8 {
+        match self {
+            Mode::KnownLength => 0,
+            Mode::IndeterminateLength => 2,
+        }
+    }
+
+    fn response_code(self) -> u8 {
+        match self {
+            Mode::KnownLength => 1,
+            Mode::IndeterminateLength => 3,
+        }
+    }
+}
+
 impl TryFrom<u64> for Mode {
     type Error = Error;
     fn try_from(t: u64) -> Result<Self, Self::Error> {
@@ -127,6 +143,12 @@ impl TryFrom<u64> for Mode {
         }
     }
 }
+
+/// What each field adds to the size of a field section, on top of its name and value.
+/// This is the same allowance that HTTP/2 and HTTP/3 make; see
+/// [Section 4.2.2 of RFC 9114](https://datatracker.ietf.org/doc/html/rfc9114#section-4.2.2).
+#[cfg(feature = "stream")]
+const FIELD_OVERHEAD: usize = 32;
 
 /// A single HTTP field.
 pub struct Field {
@@ -154,6 +176,13 @@ impl Field {
     #[must_use]
     pub fn value(&self) -> &[u8] {
         &self.value
+    }
+
+    /// The size of this field, for the purposes of limiting the size of a field section.
+    /// This is the length of the name and value, plus `FIELD_OVERHEAD`.
+    #[cfg(feature = "stream")]
+    fn size(&self) -> usize {
+        self.name.len() + self.value.len() + FIELD_OVERHEAD
     }
 
     #[cfg(feature = "http")]
@@ -684,12 +713,11 @@ impl ControlData {
     }
 
     #[must_use]
-    fn code(&self, mode: Mode) -> u64 {
-        match (self, mode) {
-            (Self::Request { .. }, Mode::KnownLength) => 0,
-            (Self::Response(_), Mode::KnownLength) => 1,
-            (Self::Request { .. }, Mode::IndeterminateLength) => 2,
-            (Self::Response(_), Mode::IndeterminateLength) => 3,
+    fn code(&self, mode: Mode) -> u8 {
+        if self.is_request() {
+            mode.request_code()
+        } else {
+            mode.response_code()
         }
     }
 
