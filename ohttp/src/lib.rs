@@ -105,20 +105,31 @@ impl ClientRequest {
     /// Reads an encoded configuration and constructs a single use client sender.
     /// See `KeyConfig::decode` for the structure details.
     pub fn from_encoded_config(encoded_config: &[u8]) -> Res<Self> {
-        let mut config = KeyConfig::decode(encoded_config)?;
-        Self::from_config(&mut config)
+        Self::from_decoded_config(KeyConfig::decode(encoded_config)?)
     }
 
-    /// Reads an encoded list of configurations and constructs a single use client sender
-    /// from the first supported configuration.
+    /// Constructs a single-use client sender from the highest-priority supported KEM
+    /// in an encoded list. Configurations with the same KEM retain their advertised order.
     /// See `KeyConfig::decode_list` for the structure details.
     pub fn from_encoded_config_list(encoded_config_list: &[u8]) -> Res<Self> {
-        let configs = KeyConfig::decode_list(encoded_config_list)?;
-        if let Some(mut config) = configs.into_iter().next() {
-            Self::from_config(&mut config)
-        } else {
-            Err(Error::Unsupported)
-        }
+        let mut preferred: Option<KeyConfig> = None;
+        KeyConfig::visit_list(encoded_config_list, |config| {
+            if preferred
+                .as_ref()
+                .is_none_or(|current| config.is_preferred(current))
+            {
+                preferred = Some(config);
+            }
+        })?;
+        Self::from_decoded_config(preferred.ok_or(Error::Unsupported)?)
+    }
+
+    fn from_decoded_config(config: KeyConfig) -> Res<Self> {
+        Ok(Self {
+            key_id: config.key_id,
+            config: config.select(config.symmetric[0])?,
+            pk: config.pk,
+        })
     }
 
     /// Encapsulate a request.  This consumes this object.
@@ -758,5 +769,100 @@ mod test {
 
         let response = client_response.decapsulate(&enc_response).unwrap();
         assert_eq!(&response[..], RESPONSE);
+    }
+
+    fn selected_config(encoded: &[u8]) -> (KeyId, Kem) {
+        let client = ClientRequest::from_encoded_config_list(encoded).unwrap();
+        let (request, _) = client.encapsulate(REQUEST).unwrap();
+        let [id, high, low] = request[..3].try_into().unwrap();
+        (id, Kem::try_from(u16::from_be_bytes([high, low])).unwrap())
+    }
+
+    #[test]
+    fn request_from_config_list_keeps_first_equal_kem() {
+        init();
+        let first = make_config();
+        let mut second = first.clone();
+        second.key_id += 1;
+        for entries in [[&first, &second], [&second, &first]] {
+            let encoded = KeyConfig::encode_list(&entries).unwrap();
+            assert_eq!(selected_config(&encoded), (entries[0].key_id, KEM));
+        }
+    }
+
+    #[test]
+    fn request_from_config_list_respects_kem_preference() {
+        init();
+        let configs = [
+            (KEY_ID, Kem::XWing),
+            (KEY_ID + 1, Kem::X25519Sha256),
+            (KEY_ID + 2, Kem::P256Sha256),
+            (KEY_ID + 3, Kem::P384Sha384),
+            (KEY_ID + 4, Kem::P521Sha512),
+        ]
+        .into_iter()
+        .filter(|&(_, kem)| HpkeConfig::new(kem, Kdf::HkdfSha256, Aead::Aes128Gcm).supported())
+        .filter_map(
+            |(id, kem)| match KeyConfig::new(id, kem, SYMMETRIC.to_vec()) {
+                Ok(config) => Some(config),
+                // A provider can support a KEM for sending without generating its keys.
+                Err(Error::Unsupported) => None,
+                Err(error) => panic!("failed to generate key for {kem:?}: {error}"),
+            },
+        )
+        .collect::<Vec<_>>();
+
+        for (preferred, other) in configs.iter().zip(configs.iter().skip(1)) {
+            for entries in [[preferred, other], [other, preferred]] {
+                let encoded = KeyConfig::encode_list(&entries).unwrap();
+                assert_eq!(selected_config(&encoded), (preferred.key_id, preferred.kem));
+            }
+        }
+    }
+
+    #[test]
+    fn request_from_config_list_skips_unsupported_suites() {
+        init();
+        let unusable = KeyConfig::new(KEY_ID + 1, KEM, SYMMETRIC.to_vec()).unwrap();
+        let mut encoded = KeyConfig::encode_list(&[unusable]).unwrap();
+        let suites_start = encoded.len() - SYMMETRIC.len() * size_of::<[u16; 2]>();
+        encoded[suites_start..].fill(0);
+        assert!(matches!(
+            ClientRequest::from_encoded_config_list(&encoded),
+            Err(Error::Unsupported)
+        ));
+
+        encoded.extend(KeyConfig::encode_list(&[make_config()]).unwrap());
+        assert_eq!(selected_config(&encoded), (KEY_ID, KEM));
+    }
+
+    #[test]
+    fn request_from_config_list_rejects_truncated_entries() {
+        init();
+        let valid = KeyConfig::encode_list(&[make_config()]).unwrap();
+        let [high, low] = u16::from(Kem::XWing).to_be_bytes();
+        for tail in [&[0, 1][..], &[0, 3, KEY_ID, high, low]] {
+            let mut encoded = valid.clone();
+            encoded.extend_from_slice(tail);
+            assert!(matches!(
+                ClientRequest::from_encoded_config_list(&encoded),
+                Err(Error::Truncated)
+            ));
+        }
+    }
+
+    #[test]
+    fn request_from_config_list_rejects_extra_bytes_in_entry() {
+        init();
+        let config = make_config();
+        let mut encoded = KeyConfig::encode_list(&[&config]).unwrap();
+        let mut extra = config.encode().unwrap();
+        extra.push(0);
+        encoded.extend_from_slice(&u16::try_from(extra.len()).unwrap().to_be_bytes());
+        encoded.extend(extra);
+        assert!(matches!(
+            ClientRequest::from_encoded_config_list(&encoded),
+            Err(Error::Format)
+        ));
     }
 }

@@ -1,7 +1,4 @@
-use std::{
-    convert::TryFrom,
-    io::{BufRead, BufReader, Cursor, Read},
-};
+use std::{convert::TryFrom, io::Cursor};
 
 use byteorder::{NetworkEndian, ReadBytesExt, WriteBytesExt};
 
@@ -42,6 +39,10 @@ impl SymmetricSuite {
     pub fn aead(self) -> AeadId {
         self.aead
     }
+
+    fn supported(self, kem: Kem) -> bool {
+        HpkeConfig::new(kem, self.kdf, self.aead).supported()
+    }
 }
 
 /// The key configuration of a server.  This can be used by both client and server.
@@ -58,10 +59,15 @@ pub struct KeyConfig {
 }
 
 impl KeyConfig {
+    /// Returns `true` if this KEM is preferred to `other`.
+    pub(crate) fn is_preferred(&self, other: &Self) -> bool {
+        self.kem.is_preferred(other.kem)
+    }
+
     /// Remove unsupported symmetric suites.
     /// Fails if none of the suites are supported.
     fn strip_unsupported(symmetric: &mut Vec<SymmetricSuite>, kem: Kem) -> Res<()> {
-        symmetric.retain(|s| HpkeConfig::new(kem, s.kdf(), s.aead()).supported());
+        symmetric.retain(|s| s.supported(kem));
         if symmetric.is_empty() {
             Err(Error::Unsupported)
         } else {
@@ -180,45 +186,39 @@ impl KeyConfig {
 
     /// Construct a configuration from the encoded server configuration.
     /// The format of `encoded_config` is the output of `Self::encode`.
-    pub fn decode(encoded_config: &[u8]) -> Res<Self> {
-        let end_position = u64::try_from(encoded_config.len())?;
-        let mut r = Cursor::new(encoded_config);
-        let key_id = r.read_u8()?;
-        let kem = Kem::try_from(r.read_u16::<NetworkEndian>()?)?;
+    pub fn decode(mut encoded_config: &[u8]) -> Res<Self> {
+        let key_id = encoded_config.read_u8()?;
+        let kem = Kem::try_from(encoded_config.read_u16::<NetworkEndian>()?)?;
 
-        // Note that the KDF and AEAD doesn't matter here.
+        let (pk_buf, mut suites) = encoded_config
+            .split_at_checked(kem.n_pk())
+            .ok_or(Error::Truncated)?;
+        let sym_len = usize::from(suites.read_u16::<NetworkEndian>()?);
+        if suites.len() < sym_len {
+            return Err(Error::Truncated);
+        }
+        if suites.len() != sym_len || sym_len == 0 || sym_len % 4 != 0 {
+            return Err(Error::Format);
+        }
+        // Validate the framing of recognized KEMs even when the backend cannot use them.
         let kem_config = HpkeConfig::new(kem, Kdf::HkdfSha256, AeadId::Aes128Gcm);
         if !kem_config.supported() {
             return Err(Error::Unsupported);
         }
-        let mut pk_buf = vec![0; kem_config.kem().n_pk()];
-        r.read_exact(&mut pk_buf)?;
-
-        let sym_len = r.read_u16::<NetworkEndian>()?;
-        let mut sym = vec![0; usize::from(sym_len)];
-        r.read_exact(&mut sym)?;
-        if sym.is_empty() || (sym.len() % 4 != 0) {
-            return Err(Error::Format);
+        let pk = HpkeR::decode_public_key(kem, pk_buf)?;
+        let (suites, _) = suites.as_chunks::<4>();
+        let symmetric: Vec<_> = suites
+            .iter()
+            .filter_map(|&[k0, k1, a0, a1]| {
+                let kdf = Kdf::try_from(u16::from_be_bytes([k0, k1])).ok()?;
+                let aead = AeadId::try_from(u16::from_be_bytes([a0, a1])).ok()?;
+                let suite = SymmetricSuite::new(kdf, aead);
+                suite.supported(kem).then_some(suite)
+            })
+            .collect();
+        if symmetric.is_empty() {
+            return Err(Error::Unsupported);
         }
-        let sym_count = sym.len() / 4;
-        let mut sym_r = BufReader::new(&sym[..]);
-        let mut symmetric = Vec::with_capacity(sym_count);
-        for _ in 0..sym_count {
-            let kdf = Kdf::try_from(sym_r.read_u16::<NetworkEndian>()?);
-            let aead = AeadId::try_from(sym_r.read_u16::<NetworkEndian>()?);
-            // Skip any suites with unknown identifiers.
-            if let (Ok(kdf), Ok(aead)) = (kdf, aead) {
-                symmetric.push(SymmetricSuite::new(kdf, aead));
-            }
-        }
-
-        // Check that there was nothing extra and we are at the end of the buffer.
-        if r.position() != end_position {
-            return Err(Error::Format);
-        }
-
-        let pk = HpkeR::decode_public_key(kem_config.kem(), &pk_buf)?;
-        Self::strip_unsupported(&mut symmetric, kem)?;
 
         Ok(Self {
             key_id,
@@ -233,27 +233,23 @@ impl KeyConfig {
     /// This only returns the valid and supported key configurations;
     /// unsupported configurations are dropped silently.
     pub fn decode_list(encoded_list: &[u8]) -> Res<Vec<Self>> {
-        let end_position = u64::try_from(encoded_list.len())?;
-        let mut r = Cursor::new(encoded_list);
         let mut configs = Vec::new();
-        loop {
-            if r.position() == end_position {
-                break;
-            }
-            let len = usize::from(r.read_u16::<NetworkEndian>()?);
-            let buf = r.fill_buf()?;
-            if len > buf.len() {
-                return Err(Error::Truncated);
-            }
-            let res = Self::decode(&buf[..len]);
-            r.consume(len);
-            match res {
-                Ok(config) => configs.push(config),
+        Self::visit_list(encoded_list, |config| configs.push(config))?;
+        Ok(configs)
+    }
+
+    pub(crate) fn visit_list(mut encoded: &[u8], mut visit: impl FnMut(Self)) -> Res<()> {
+        while !encoded.is_empty() {
+            let len = usize::from(encoded.read_u16::<NetworkEndian>()?);
+            let (config, rest) = encoded.split_at_checked(len).ok_or(Error::Truncated)?;
+            encoded = rest;
+            match Self::decode(config) {
+                Ok(config) => visit(config),
                 Err(Error::Unsupported) => {}
                 Err(e) => return Err(e),
             }
         }
-        Ok(configs)
+        Ok(())
     }
 
     /// Select creates a new configuration that contains the identified symmetric suite.
@@ -373,15 +369,19 @@ mod test {
             // x25519, truncated inside the KEM ID.
             assert!(matches!(trunc(2), Err(Error::Io(_))));
             // ... inside the public key.
-            assert!(matches!(trunc(4), Err(Error::Io(_))));
+            assert!(matches!(trunc(4), Err(Error::Truncated)));
             // ... inside the length of the KDF+AEAD list.
             assert!(matches!(trunc(36), Err(Error::Io(_))));
             // ... inside the KDF+AEAD list.
-            assert!(matches!(trunc(38), Err(Error::Io(_))));
+            assert!(matches!(trunc(38), Err(Error::Truncated)));
         }
 
         // And then with an extra byte at the end.
         x25519.push(0);
+        assert!(matches!(KeyConfig::decode(&x25519), Err(Error::Format)));
+
+        x25519.truncate(37);
+        x25519[35..37].fill(0);
         assert!(matches!(KeyConfig::decode(&x25519), Err(Error::Format)));
     }
 
@@ -447,14 +447,20 @@ mod test {
     fn decode_unknown_suite() {
         init();
 
-        let mut config = KeyConfig::new(KEY_ID, KEM, Vec::from(SYMMETRIC))
+        let x25519 = KeyConfig::new(KEY_ID, KEM, Vec::from(SYMMETRIC))
             .unwrap()
             .encode()
             .unwrap();
-        // Replace the first suite with the reserved value of 0x0000.
-        config[37..41].fill(0);
-        let config = KeyConfig::decode(&config).unwrap();
-        assert_eq!(config.symmetric, &SYMMETRIC[1..]);
+        let suites_start = x25519.len() - size_of::<[u16; 2]>() * SYMMETRIC.len();
+        for offset in [0, size_of::<u16>()] {
+            let mut encoded = x25519.clone();
+            let start = suites_start + offset;
+            encoded[start..start + size_of::<u16>()].fill(0);
+            assert_eq!(
+                KeyConfig::decode(&encoded).unwrap().symmetric,
+                &SYMMETRIC[1..]
+            );
+        }
 
         let mut config = KeyConfig::new(KEY_ID, KEM, vec![SYMMETRIC[0]])
             .unwrap()
