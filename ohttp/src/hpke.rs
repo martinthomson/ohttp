@@ -1,3 +1,5 @@
+use crate::{Error, err::Res};
+
 macro_rules! convert_enum {
     ($(#[$meta:meta])* $vis:vis enum $name:ident {
         $($(#[$vmeta:meta])* $vname:ident $(= $val:expr)?,)*
@@ -103,4 +105,19 @@ impl Aead {
     pub fn n_t(self) -> usize {
         16
     }
+
+    pub(crate) fn ciphertext_len(self, plaintext_len: usize) -> Res<usize> {
+        plaintext_len.checked_add(self.n_t()).ok_or(Error::Internal)
+    }
+}
+
+#[test]
+fn ciphertext_len_checks_overflow() {
+    let aead = Aead::Aes128Gcm;
+    let max_plaintext_len = usize::MAX - aead.n_t();
+    assert_eq!(aead.ciphertext_len(max_plaintext_len).unwrap(), usize::MAX);
+    assert!(matches!(
+        aead.ciphertext_len(max_plaintext_len + 1),
+        Err(Error::Internal)
+    ));
 }

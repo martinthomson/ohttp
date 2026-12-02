@@ -27,9 +27,15 @@ type GatewayKeys = Mutex<Vec<OhttpServer>>;
 fn load_tls_config(cert_path: &Path, key_path: &Path) -> Res<ServerConfig> {
     let certs = CertificateDer::pem_file_iter(cert_path)?.collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_file(key_path)?;
-    Ok(ServerConfig::builder()
+    Ok(tls_config_builder()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?)
+}
+
+fn tls_config_builder()
+-> Result<rustls::ConfigBuilder<ServerConfig, rustls::WantsVerifier>, rustls::Error> {
+    ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
 }
 
 fn parse_kem(value: &str) -> Result<Kem, String> {
@@ -201,7 +207,19 @@ async fn tls_connections(
                         None
                     }
                 },
-                Err(e) => Some(Err(e)),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    tokio::task::yield_now().await;
+                    None
+                }
+                Err(error) => Some(Err(error)),
             }
         }
     }))

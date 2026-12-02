@@ -39,6 +39,11 @@ use sys::{
     SECKEYPublicKey,
 };
 
+/// Convert a length for NSS APIs that take a signed integer.
+pub(super) fn c_int_len(len: usize) -> Res<c_int> {
+    c_int::try_from(len).map_err(|_| Error::Internal)
+}
+
 macro_rules! scoped_ptr {
     ($scoped:ident, $target:ty, $dtor:path, noptr) => {
         pub struct $scoped {

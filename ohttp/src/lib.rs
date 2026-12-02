@@ -124,6 +124,7 @@ impl ClientRequest {
     /// Encapsulate a request.  This consumes this object.
     /// This produces a response handler and the bytes of an encapsulated request.
     pub fn encapsulate(self, request: &[u8]) -> Res<(Vec<u8>, ClientResponse)> {
+        let ciphertext_len = self.config.ciphertext_len(request.len())?;
         // Build the info, which contains the message header.
         let info = build_info(INFO_REQUEST, self.key_id, self.config)?;
         let mut hpke = HpkeS::new(self.config, &self.pk, &info)?;
@@ -131,7 +132,7 @@ impl ClientRequest {
         let header = Vec::from(&info[INFO_REQUEST.len() + 1..]);
         debug_assert_eq!(header.len(), REQUEST_HEADER_LEN);
 
-        let extra = hpke.config().kem().n_enc() + hpke.config().aead().n_t() + request.len();
+        let extra = hpke.config().kem().n_enc() + ciphertext_len;
         let expected_len = header.len() + extra;
 
         let mut enc_request = header;

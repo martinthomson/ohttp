@@ -1,15 +1,11 @@
-use std::{
-    convert::{TryFrom, TryInto},
-    mem,
-    os::raw::c_int,
-};
+use std::{mem, os::raw::c_int};
 
 use log::trace;
 
 use super::{
     err::secstatus_to_res,
     p11::{
-        Item, SymKey,
+        Item, SymKey, c_int_len,
         sys::{
             self, CK_ATTRIBUTE_TYPE, CK_GENERATOR_FUNCTION, CK_MECHANISM_TYPE, CKA_DECRYPT,
             CKA_ENCRYPT, CKA_NSS_MESSAGE, CKG_GENERATE_COUNTER_XOR, CKG_NO_GENERATE, CKM_AES_GCM,
@@ -19,7 +15,7 @@ use super::{
 };
 use crate::{
     Hex,
-    crypto::{Decrypt, Encrypt},
+    crypto::{Decrypt, Encrypt, next_sequence},
     err::{Error, Res},
     hpke::Aead as AeadId,
 };
@@ -33,15 +29,6 @@ const COUNTER_LEN: usize = mem::size_of::<SequenceNumber>();
 const TAG_LEN: usize = 16;
 
 pub type SequenceNumber = u64;
-
-/// All the lengths used by `PK11_AEADOp` are signed.  This converts to that.
-fn c_int_len<T>(l: T) -> c_int
-where
-    T: TryInto<c_int>,
-    T::Error: std::error::Error,
-{
-    l.try_into().unwrap()
-}
 
 unsafe fn destroy_aead_context(ctx: *mut PK11Context) {
     unsafe {
@@ -131,30 +118,38 @@ impl Aead {
     }
 
     fn do_open(ctx: &Context, aad: &[u8], ct: &[u8], nonce: &mut [u8], gfun: u32) -> Res<Vec<u8>> {
+        let pt_expected = ct.len().checked_sub(TAG_LEN).ok_or(Error::Truncated)?;
+        let maxout = c_int_len(ct.len())?;
+        let aad_len = c_int_len(aad.len())?;
+        let nonce_len = c_int_len(nonce.len())?;
+        let tag_len = c_int_len(TAG_LEN)?;
+        let input_len = maxout - tag_len;
+        let mut tag = [0; TAG_LEN];
+        tag.copy_from_slice(&ct[pt_expected..]);
         let mut pt = vec![0; ct.len()]; // NSS needs more space than it uses for plaintext.
         let mut pt_len: c_int = 0;
-        let pt_expected = ct.len().checked_sub(TAG_LEN).ok_or(Error::Truncated)?;
         secstatus_to_res(unsafe {
             PK11_AEADOp(
                 ctx.ptr(),
                 CK_GENERATOR_FUNCTION::from(gfun),
-                c_int_len(NONCE_LEN - COUNTER_LEN), // Fixed portion of the nonce.
+                c_int_len(NONCE_LEN - COUNTER_LEN)?, // Fixed portion of the nonce.
                 nonce.as_mut_ptr(),
-                c_int_len(nonce.len()),
+                nonce_len,
                 aad.as_ptr(),
-                c_int_len(aad.len()),
+                aad_len,
                 pt.as_mut_ptr(),
                 &raw mut pt_len,
-                c_int_len(pt.len()),                     // signed :(
-                ct.as_ptr().add(pt_expected).cast_mut(), // const cast :(
-                c_int_len(TAG_LEN),
+                maxout,
+                tag.as_mut_ptr(),
+                tag_len,
                 ct.as_ptr(),
-                c_int_len(pt_expected),
+                input_len,
             )
         })?;
-        let len = usize::try_from(pt_len).unwrap();
-        debug_assert_eq!(len, pt_expected);
-        pt.truncate(len);
+        if pt_len != input_len {
+            return Err(Error::Internal);
+        }
+        pt.truncate(pt_expected);
         Ok(pt)
     }
 
@@ -174,8 +169,9 @@ impl Decrypt for Aead {
         assert_eq!(self.mode, Mode::Decrypt);
         // Note: NSS doesn't do any nonce generation for decryption, which is CRAZY.
         // As in HPKE, only a successful open uses up a sequence number.
+        let next = next_sequence(self.decrypt_counter)?;
         let pt = self.open_seq(aad, self.decrypt_counter, ct)?;
-        self.decrypt_counter += 1;
+        self.decrypt_counter = next;
         Ok(pt)
     }
 
@@ -193,30 +189,37 @@ impl Encrypt for Aead {
         // Ciphertext with enough space for the tag.
         // Even though we give the operation a separate buffer for the tag,
         // reserve the capacity on allocation.
-        let mut ct = vec![0; pt.len() + TAG_LEN];
+        let size = pt.len().checked_add(TAG_LEN).ok_or(Error::Internal)?;
+        let maxout = c_int_len(size)?;
+        let aad_len = c_int_len(aad.len())?;
+        let tag_len = c_int_len(TAG_LEN)?;
+        let input_len = maxout - tag_len;
+        let mut ct = vec![0; size];
         let mut ct_len: c_int = 0;
-        let mut tag = vec![0; TAG_LEN];
+        let mut tag = [0; TAG_LEN];
         secstatus_to_res(unsafe {
             PK11_AEADOp(
                 self.ctx.ptr(),
                 CK_GENERATOR_FUNCTION::from(CKG_GENERATE_COUNTER_XOR),
-                c_int_len(NONCE_LEN - COUNTER_LEN), // Fixed portion of the nonce.
+                c_int_len(NONCE_LEN - COUNTER_LEN)?, // Fixed portion of the nonce.
                 nonce.as_mut_ptr(),
-                c_int_len(nonce.len()),
+                c_int_len(nonce.len())?,
                 aad.as_ptr(),
-                c_int_len(aad.len()),
+                aad_len,
                 ct.as_mut_ptr(),
                 &raw mut ct_len,
-                c_int_len(ct.len()), // signed :(
+                maxout,
                 tag.as_mut_ptr(),
-                c_int_len(tag.len()),
+                tag_len,
                 pt.as_ptr(),
-                c_int_len(pt.len()),
+                input_len,
             )
         })?;
-        ct.truncate(usize::try_from(ct_len).unwrap());
-        debug_assert_eq!(ct.len(), pt.len());
-        ct.append(&mut tag);
+        if ct_len != input_len {
+            return Err(Error::Internal);
+        }
+        ct.truncate(pt.len());
+        ct.extend_from_slice(&tag);
         Ok(ct)
     }
 
@@ -390,6 +393,7 @@ mod test {
             let ct = e.seal(&[], PT).unwrap();
             trace!("ct{i}: {}", Hex(&ct));
 
+            assert!(d.open(b"wrong aad", &ct).is_err());
             let pt = d.open(&[], &ct).unwrap();
             assert_eq!(pt, PT);
         }
