@@ -8,7 +8,7 @@ use std::{
 };
 
 use bhttp::{Message, Mode, StatusCode};
-use futures_util::stream::StreamExt;
+use futures_util::stream::{Stream, StreamExt};
 use ohttp::{
     KeyConfig, Server as OhttpServer, SymmetricSuite,
     hpke::{Aead, Kdf, Kem},
@@ -17,18 +17,38 @@ use rustls::ServerConfig;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use structopt::StructOpt;
 use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_stream::wrappers::TcpListenerStream;
 use warp::Filter;
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
+type GatewayKeys = Mutex<Vec<OhttpServer>>;
 
 fn load_tls_config(cert_path: &Path, key_path: &Path) -> Res<ServerConfig> {
     let certs = CertificateDer::pem_file_iter(cert_path)?.collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_file(key_path)?;
-    Ok(ServerConfig::builder()
+    Ok(tls_config_builder()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?)
+}
+
+fn tls_config_builder()
+-> Result<rustls::ConfigBuilder<ServerConfig, rustls::WantsVerifier>, rustls::Error> {
+    ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+}
+
+fn parse_kem(value: &str) -> Result<Kem, String> {
+    match value {
+        "x25519" => Ok(Kem::X25519Sha256),
+        "xwing" => Ok(Kem::XWing),
+        "p256" => Ok(Kem::P256Sha256),
+        "p384" => Ok(Kem::P384Sha384),
+        "p521" => Ok(Kem::P521Sha512),
+        _ => Err(format!(
+            "unknown KEM {value:?}, expected x25519, xwing, p256, p384, or p521"
+        )),
+    }
 }
 
 #[derive(Debug, StructOpt)]
@@ -42,6 +62,10 @@ struct Args {
     #[structopt(long, short = "n", alias = "indefinite")]
     indeterminate: bool,
 
+    /// Advertise a key for each supported option, in argument order.
+    #[structopt(long = "kem", number_of_values = 1, parse(try_from_str = parse_kem), default_value = "x25519")]
+    kems: Vec<Kem>,
+
     /// Certificate to use for serving.
     #[structopt(long, short = "c", default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/server.crt"))]
     certificate: PathBuf,
@@ -52,6 +76,28 @@ struct Args {
 }
 
 impl Args {
+    fn servers(&self) -> Res<Vec<OhttpServer>> {
+        let max_keys = usize::from(u8::MAX) + 1;
+        if self.kems.len() > max_keys {
+            return Err(format!("at most {max_keys} --kem options are allowed").into());
+        }
+        let mut servers = Vec::new();
+        for &kem in &self.kems {
+            let key_id = u8::try_from(servers.len())?;
+            match new_server(key_id, kem) {
+                Ok(server) => servers.push(server),
+                Err(ohttp::Error::Unsupported) => {
+                    eprintln!("Warning: skipping unsupported KEM {kem:?}");
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if servers.is_empty() {
+            return Err("no supported KEMs requested".into());
+        }
+        Ok(servers)
+    }
+
     fn mode(&self) -> Mode {
         if self.indeterminate {
             Mode::IndeterminateLength
@@ -61,14 +107,21 @@ impl Args {
     }
 }
 
-fn generate_reply(
-    ohttp_ref: &Arc<Mutex<OhttpServer>>,
-    enc_request: &[u8],
-    mode: Mode,
-) -> Res<Vec<u8>> {
-    let ohttp = ohttp_ref.lock().unwrap();
-    let (request, server_response) = ohttp.decapsulate(enc_request)?;
-    let bin_request = Message::read_bhttp(&mut Cursor::new(&request[..]))?;
+fn generate_reply(servers: &GatewayKeys, enc_request: &[u8], mode: Mode) -> Res<Vec<u8>> {
+    let id = usize::from(*enc_request.first().ok_or(ohttp::Error::Truncated)?);
+    let servers = servers.lock().unwrap();
+    let (request, server_response) = servers
+        .get(id)
+        .ok_or(ohttp::Error::KeyId)?
+        .decapsulate(enc_request)?;
+    Ok(server_response.encapsulate(&write_target_reply(&request, mode)?)?)
+}
+
+fn write_target_reply(request: &[u8], mode: Mode) -> Result<Vec<u8>, bhttp::Error> {
+    let bin_request = Message::read_bhttp(&mut Cursor::new(request))?;
+    if !bin_request.control().is_request() {
+        return Err(bhttp::Error::ExpectedRequest);
+    }
 
     let mut bin_response = Message::response(StatusCode::OK);
     bin_response.write_content(b"Received:\r\n---8<---\r\n");
@@ -79,14 +132,13 @@ fn generate_reply(
 
     let mut response = Vec::new();
     bin_response.write_bhttp(mode, &mut response)?;
-    let enc_response = server_response.encapsulate(&response)?;
-    Ok(enc_response)
+    Ok(response)
 }
 
 #[allow(clippy::unused_async)]
 async fn serve(
     body: warp::hyper::body::Bytes,
-    ohttp: Arc<Mutex<OhttpServer>>,
+    ohttp: Arc<GatewayKeys>,
     mode: Mode,
 ) -> Result<impl warp::Reply, std::convert::Infallible> {
     match generate_reply(&ohttp, &body[..], mode) {
@@ -108,43 +160,43 @@ async fn serve(
 }
 
 fn with_ohttp(
-    ohttp: Arc<Mutex<OhttpServer>>,
-) -> impl Filter<Extract = (Arc<Mutex<OhttpServer>>,), Error = std::convert::Infallible> + Clone {
+    ohttp: Arc<GatewayKeys>,
+) -> impl Filter<Extract = (Arc<GatewayKeys>,), Error = std::convert::Infallible> + Clone {
     warp::any().map(move || Arc::clone(&ohttp))
 }
 
-#[tokio::main]
-async fn main() -> Res<()> {
-    let args = Args::from_args();
-    ::ohttp::init();
-    env_logger::try_init().unwrap();
-
+fn new_server(key_id: u8, kem: Kem) -> Result<OhttpServer, ohttp::Error> {
     let config = KeyConfig::new(
-        0,
-        Kem::X25519Sha256,
+        key_id,
+        kem,
         vec![
             SymmetricSuite::new(Kdf::HkdfSha256, Aead::Aes128Gcm),
             SymmetricSuite::new(Kdf::HkdfSha256, Aead::ChaCha20Poly1305),
         ],
     )?;
-    let ohttp = OhttpServer::new(config)?;
-    println!(
-        "Config: {}",
-        hex::encode(KeyConfig::encode_list(&[ohttp.config()])?)
-    );
-    let mode = args.mode();
+    OhttpServer::new(config)
+}
 
-    let filter = warp::post()
+fn gateway_filter(
+    ohttp: Vec<OhttpServer>,
+    mode: Mode,
+) -> impl Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
+    let ohttp = Mutex::new(ohttp);
+    warp::post()
         .and(warp::path::end())
         .and(warp::body::bytes())
-        .and(with_ohttp(Arc::new(Mutex::new(ohttp))))
+        .and(with_ohttp(Arc::new(ohttp)))
         .and(warp::any().map(move || mode))
-        .and_then(serve);
+        .and_then(serve)
+}
 
+async fn tls_connections(
+    args: &Args,
+) -> Res<impl Stream<Item = std::io::Result<TlsStream<tokio::net::TcpStream>>>> {
     let tls_config = Arc::new(load_tls_config(&args.certificate, &args.key)?);
     let acceptor = TlsAcceptor::from(tls_config);
     let listener = TcpListener::bind(args.address).await?;
-    let incoming = TcpListenerStream::new(listener).filter_map(move |conn| {
+    Ok(TcpListenerStream::new(listener).filter_map(move |conn| {
         let acceptor = acceptor.clone();
         async move {
             match conn {
@@ -155,12 +207,161 @@ async fn main() -> Res<()> {
                         None
                     }
                 },
-                Err(e) => Some(Err(e)),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    tokio::task::yield_now().await;
+                    None
+                }
+                Err(error) => Some(Err(error)),
             }
         }
-    });
+    }))
+}
 
+#[tokio::main]
+async fn main() -> Res<()> {
+    let args = Args::from_args();
+    ::ohttp::init();
+    env_logger::try_init().unwrap();
+
+    let servers = args.servers()?;
+    let configs = servers.iter().map(OhttpServer::config).collect::<Vec<_>>();
+    println!("Config: {}", hex::encode(KeyConfig::encode_list(&configs)?));
+    let filter = gateway_filter(servers, args.mode());
+    let incoming = tls_connections(&args).await?;
     warp::serve(filter).serve_incoming(incoming).await;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use ohttp::ClientRequest;
+
+    use super::{
+        Args, Cursor, Kem, KeyConfig, Message, Mode, OhttpServer, StatusCode, StructOpt,
+        gateway_filter, new_server,
+    };
+
+    #[test]
+    fn kem_options() {
+        ohttp::init();
+        let default = Args::from_iter_safe(["ohttp-server"]).unwrap();
+        assert_eq!(default.kems, [Kem::X25519Sha256]);
+        assert!(matches!(default.mode(), Mode::KnownLength));
+        let indeterminate = Args::from_iter_safe(["ohttp-server", "--indeterminate"]).unwrap();
+        assert!(matches!(indeterminate.mode(), Mode::IndeterminateLength));
+        let unknown = Args::from_iter_safe(["ohttp-server", "--kem=unknown"]);
+        assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn too_many_kem_options() {
+        let flags = std::iter::once("ohttp-server").chain(std::iter::repeat_n(
+            "--kem=x25519",
+            usize::from(u8::MAX) + 2,
+        ));
+        let args = Args::from_iter_safe(flags).unwrap();
+        assert!(args.servers().is_err());
+    }
+
+    #[tokio::test]
+    async fn gateway_routes_each_advertised_key() {
+        const X_WING: (&str, Kem) = ("--kem=xwing", Kem::XWing);
+        const X25519: (&str, Kem) = ("--kem=x25519", Kem::X25519Sha256);
+        const OPTIONS: [(&str, Kem); 5] = [
+            X_WING,
+            X25519,
+            ("--kem=p256", Kem::P256Sha256),
+            ("--kem=p384", Kem::P384Sha384),
+            ("--kem=p521", Kem::P521Sha512),
+        ];
+
+        ohttp::init();
+        let supported: Vec<_> = OPTIONS
+            .into_iter()
+            .filter_map(|(_, kem)| match new_server(0, kem) {
+                Ok(_) => Some(kem),
+                Err(ohttp::Error::Unsupported) => None,
+                Err(error) => panic!("failed to create a key for {kem:?}: {error}"),
+            })
+            .collect();
+        let orders: &[&[(&str, Kem)]] = &[
+            &[X_WING],
+            &[X25519],
+            &[X_WING, X25519],
+            &[X25519, X_WING],
+            &[X25519, X25519],
+            &OPTIONS,
+        ];
+
+        let message = Message::read_http(&mut Cursor::new(
+            b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n\r\ntest",
+        ))
+        .unwrap();
+        let mut wire = Vec::new();
+        message.write_bhttp(Mode::KnownLength, &mut wire).unwrap();
+        let mut expected = Vec::from(&b"Received:\r\n---8<---\r\n"[..]);
+        message.write_http(&mut expected).unwrap();
+        expected.extend_from_slice(b"--->8---\r\n");
+
+        for &order in orders {
+            let flags = std::iter::once("ohttp-server").chain(order.iter().map(|&(flag, _)| flag));
+            let args = Args::from_iter_safe(flags).unwrap();
+            let expected_kems: Vec<_> = order
+                .iter()
+                .map(|&(_, kem)| kem)
+                .filter(|kem| supported.contains(kem))
+                .collect();
+            let servers = args.servers();
+            if expected_kems.is_empty() {
+                assert!(servers.is_err());
+                continue;
+            }
+            let servers = servers.unwrap();
+            let list = KeyConfig::encode_list(
+                &servers.iter().map(OhttpServer::config).collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let configs = KeyConfig::decode_list(&list).unwrap();
+            assert_eq!(configs.len(), expected_kems.len());
+            let server = gateway_filter(servers, Mode::KnownLength);
+
+            for (index, (config, kem)) in configs.iter().zip(expected_kems).enumerate() {
+                let client = ClientRequest::from_encoded_config(&config.encode().unwrap()).unwrap();
+                let (request, response) = client.encapsulate(&wire).unwrap();
+                assert_eq!(request[0], u8::try_from(index).unwrap());
+                assert_eq!(request[1..3], u16::from(kem).to_be_bytes());
+                let reply = warp::test::request()
+                    .method("POST")
+                    .body(request)
+                    .reply(&server)
+                    .await;
+                assert_eq!(reply.status(), 200);
+                assert_eq!(reply.headers()["content-type"], "message/ohttp-res");
+                let clear = response.decapsulate(reply.body()).unwrap();
+                let response = Message::read_bhttp(&mut Cursor::new(clear)).unwrap();
+                assert_eq!(response.control().status(), Some(StatusCode::OK));
+                assert_eq!(response.content(), expected);
+            }
+        }
+    }
+    #[test]
+    fn rejects_response_as_request() {
+        let mut wire = Vec::new();
+        super::Message::response(super::StatusCode::OK)
+            .write_bhttp(super::Mode::KnownLength, &mut wire)
+            .unwrap();
+        assert!(matches!(
+            super::write_target_reply(&wire, super::Mode::KnownLength),
+            Err(bhttp::Error::ExpectedRequest)
+        ));
+    }
 }

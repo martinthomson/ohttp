@@ -20,13 +20,7 @@ mod rh;
 #[cfg(feature = "stream")]
 pub mod stream;
 
-use std::{
-    cmp::max,
-    convert::TryFrom,
-    fmt::Write,
-    io::{Cursor, Read},
-    mem::size_of,
-};
+use std::{cmp::max, convert::TryFrom, fmt::Write, io::Cursor, mem::size_of};
 
 use byteorder::{NetworkEndian, WriteBytesExt};
 use crypto::{Decrypt, Encrypt};
@@ -111,29 +105,37 @@ impl ClientRequest {
     /// Reads an encoded configuration and constructs a single use client sender.
     /// See `KeyConfig::decode` for the structure details.
     pub fn from_encoded_config(encoded_config: &[u8]) -> Res<Self> {
-        let mut config = KeyConfig::decode(encoded_config)?;
-        Self::from_config(&mut config)
+        Self::from_decoded_config(KeyConfig::decode(encoded_config)?)
     }
 
-    /// Reads an encoded list of configurations and constructs a single use client sender
-    /// from the first supported configuration.
+    /// Constructs a single-use client sender from the highest-priority supported KEM
+    /// in an encoded list. Configurations with the same KEM retain their advertised order.
     /// See `KeyConfig::decode_list` for the structure details.
     pub fn from_encoded_config_list(encoded_config_list: &[u8]) -> Res<Self> {
-        // Only the first supported configuration is used.
-        let mut selected = None;
-        KeyConfig::decode_each(encoded_config_list, |config| {
-            selected.get_or_insert(config);
+        let mut preferred: Option<KeyConfig> = None;
+        KeyConfig::visit_list(encoded_config_list, |config| {
+            if preferred
+                .as_ref()
+                .is_none_or(|current| config.is_preferred(current))
+            {
+                preferred = Some(config);
+            }
         })?;
-        if let Some(mut config) = selected {
-            Self::from_config(&mut config)
-        } else {
-            Err(Error::Unsupported)
-        }
+        Self::from_decoded_config(preferred.ok_or(Error::Unsupported)?)
+    }
+
+    fn from_decoded_config(config: KeyConfig) -> Res<Self> {
+        Ok(Self {
+            key_id: config.key_id,
+            config: config.select(config.symmetric[0])?,
+            pk: config.pk,
+        })
     }
 
     /// Encapsulate a request.  This consumes this object.
     /// This produces a response handler and the bytes of an encapsulated request.
     pub fn encapsulate(self, request: &[u8]) -> Res<(Vec<u8>, ClientResponse)> {
+        let ciphertext_len = self.config.ciphertext_len(request.len())?;
         // Build the info, which contains the message header.
         let info = build_info(INFO_REQUEST, self.key_id, self.config)?;
         let mut hpke = HpkeS::new(self.config, &self.pk, &info)?;
@@ -141,7 +143,7 @@ impl ClientRequest {
         let header = Vec::from(&info[INFO_REQUEST.len() + 1..]);
         debug_assert_eq!(header.len(), REQUEST_HEADER_LEN);
 
-        let extra = hpke.config().kem().n_enc() + hpke.config().aead().n_t() + request.len();
+        let extra = hpke.config().kem().n_enc() + ciphertext_len;
         let expected_len = header.len() + extra;
 
         let mut enc_request = header;
@@ -188,25 +190,6 @@ impl Server {
         &self.config
     }
 
-    fn decode_request_header(&self, r: &mut Cursor<&[u8]>, label: &[u8]) -> Res<(HpkeR, Vec<u8>)> {
-        let config = self.config.decode_hpke_config(r)?;
-        let info = build_info(label, self.config.key_id, config)?;
-
-        let mut enc = vec![0; config.kem().n_enc()];
-        r.read_exact(&mut enc)?;
-
-        Ok((
-            HpkeR::new(
-                config,
-                &self.config.pk,
-                self.config.sk.as_ref().unwrap(),
-                &enc,
-                &info,
-            )?,
-            enc,
-        ))
-    }
-
     /// Remove encapsulation on a request.
     /// # Panics
     /// Not as a consequence of this code, but Rust won't know that for sure.
@@ -214,11 +197,25 @@ impl Server {
         if enc_request.len() <= REQUEST_HEADER_LEN {
             return Err(Error::Truncated);
         }
-        let mut r = Cursor::new(enc_request);
-        let (mut hpke, enc) = self.decode_request_header(&mut r, INFO_REQUEST)?;
+        let (header, payload) = enc_request.split_at(REQUEST_HEADER_LEN);
+        let config = self.config.decode_hpke_config(&mut Cursor::new(header))?;
+        let (enc, ciphertext) = payload
+            .split_at_checked(config.kem().n_enc())
+            .ok_or(Error::Truncated)?;
 
-        let request = hpke.open(&[], &enc_request[usize::try_from(r.position())?..])?;
-        Ok((request, ServerResponse::new(&hpke, &enc)?))
+        let mut info = [0; INFO_REQUEST.len() + 1 + REQUEST_HEADER_LEN];
+        info[..INFO_REQUEST.len()].copy_from_slice(INFO_REQUEST);
+        info[INFO_REQUEST.len() + 1..].copy_from_slice(header);
+        trace!("HPKE info: {}", Hex(&info));
+        let mut hpke = HpkeR::new(
+            config,
+            &self.config.pk,
+            self.config.sk.as_ref().unwrap(),
+            enc,
+            &info,
+        )?;
+        let request = hpke.open(&[], ciphertext)?;
+        Ok((request, ServerResponse::new(&hpke, enc)?))
     }
 
     /// Remove encapsulation on a streamed request.
@@ -452,6 +449,32 @@ mod test {
     }
 
     #[test]
+    fn request_response_kdf() {
+        init();
+
+        for kdf in [Kdf::HkdfSha384, Kdf::HkdfSha512] {
+            if !super::HpkeConfig::new(KEM, kdf, Aead::Aes128Gcm).supported() {
+                continue;
+            }
+
+            let symmetric = vec![SymmetricSuite::new(kdf, Aead::Aes128Gcm)];
+            let server_config = KeyConfig::new(KEY_ID, KEM, symmetric).unwrap();
+            let server = Server::new(server_config).unwrap();
+            let encoded_config = server.config().encode().unwrap();
+
+            let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
+            let (enc_request, client_response) = client.encapsulate(REQUEST).unwrap();
+
+            let (request, server_response) = server.decapsulate(&enc_request).unwrap();
+            assert_eq!(&request[..], REQUEST);
+
+            let enc_response = server_response.encapsulate(RESPONSE).unwrap();
+            let response = client_response.decapsulate(&enc_response).unwrap();
+            assert_eq!(&response[..], RESPONSE);
+        }
+    }
+
+    #[test]
     fn secrets_not_logged() {
         // Test Case 1 from <https://tools.ietf.org/html/rfc5869#appendix-A.1>,
         // with the salt split into `enc` and the response nonce.
@@ -601,7 +624,23 @@ mod test {
         }
     }
 
-    fn request_truncated(cut: usize) {
+    #[test]
+    fn request_response_rejects_tampered_ciphertext() {
+        init();
+        let server = Server::new(make_config()).unwrap();
+        let encoded = server.config().encode().unwrap();
+        let client = ClientRequest::from_encoded_config(&encoded).unwrap();
+        let (mut request, client_response) = client.encapsulate(REQUEST).unwrap();
+        let (_, server_response) = server.decapsulate(&request).unwrap();
+        *request.last_mut().unwrap() ^= 1;
+        assert!(server.decapsulate(&request).is_err());
+
+        let mut response = server_response.encapsulate(RESPONSE).unwrap();
+        *response.last_mut().unwrap() ^= 1;
+        assert!(client_response.decapsulate(&response).is_err());
+    }
+
+    fn request_truncated(cut: usize) -> Res<(Vec<u8>, crate::ServerResponse)> {
         init();
 
         let server_config = make_config();
@@ -611,25 +650,27 @@ mod test {
         let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
         let (enc_request, _) = client.encapsulate(REQUEST).unwrap();
 
-        let res = server.decapsulate(&enc_request[..cut]);
-        assert_truncated(res);
+        server.decapsulate(&enc_request[..cut])
     }
 
     #[test]
     fn request_truncated_header() {
-        request_truncated(4);
+        assert!(matches!(
+            request_truncated(crate::REQUEST_HEADER_LEN),
+            Err(Error::Truncated)
+        ));
     }
 
     #[test]
     fn request_truncated_enc() {
-        // header is 7, enc is 32
-        request_truncated(24);
+        let cut = crate::REQUEST_HEADER_LEN + KEM.n_enc() - 1;
+        assert!(matches!(request_truncated(cut), Err(Error::Truncated)));
     }
 
     #[test]
     fn request_truncated_ct() {
-        // header and enc is 39, aead needs at least 16 more
-        request_truncated(42);
+        let cut = crate::REQUEST_HEADER_LEN + KEM.n_enc() + SYMMETRIC[0].aead().n_t() - 1;
+        assert_truncated(request_truncated(cut));
     }
 
     /// A request that uses a symmetric suite that is not in the server
@@ -750,5 +791,100 @@ mod test {
         encoded_config_list.push(0);
         let res = ClientRequest::from_encoded_config_list(&encoded_config_list);
         assert!(matches!(res, Err(Error::Io(_))));
+    }
+  
+    fn selected_config(encoded: &[u8]) -> (KeyId, Kem) {
+        let client = ClientRequest::from_encoded_config_list(encoded).unwrap();
+        let (request, _) = client.encapsulate(REQUEST).unwrap();
+        let [id, high, low] = request[..3].try_into().unwrap();
+        (id, Kem::try_from(u16::from_be_bytes([high, low])).unwrap())
+    }
+
+    #[test]
+    fn request_from_config_list_keeps_first_equal_kem() {
+        init();
+        let first = make_config();
+        let mut second = first.clone();
+        second.key_id += 1;
+        for entries in [[&first, &second], [&second, &first]] {
+            let encoded = KeyConfig::encode_list(&entries).unwrap();
+            assert_eq!(selected_config(&encoded), (entries[0].key_id, KEM));
+        }
+    }
+
+    #[test]
+    fn request_from_config_list_respects_kem_preference() {
+        init();
+        let configs = [
+            (KEY_ID, Kem::XWing),
+            (KEY_ID + 1, Kem::X25519Sha256),
+            (KEY_ID + 2, Kem::P256Sha256),
+            (KEY_ID + 3, Kem::P384Sha384),
+            (KEY_ID + 4, Kem::P521Sha512),
+        ]
+        .into_iter()
+        .filter(|&(_, kem)| HpkeConfig::new(kem, Kdf::HkdfSha256, Aead::Aes128Gcm).supported())
+        .filter_map(
+            |(id, kem)| match KeyConfig::new(id, kem, SYMMETRIC.to_vec()) {
+                Ok(config) => Some(config),
+                // A provider can support a KEM for sending without generating its keys.
+                Err(Error::Unsupported) => None,
+                Err(error) => panic!("failed to generate key for {kem:?}: {error}"),
+            },
+        )
+        .collect::<Vec<_>>();
+
+        for (preferred, other) in configs.iter().zip(configs.iter().skip(1)) {
+            for entries in [[preferred, other], [other, preferred]] {
+                let encoded = KeyConfig::encode_list(&entries).unwrap();
+                assert_eq!(selected_config(&encoded), (preferred.key_id, preferred.kem));
+            }
+        }
+    }
+
+    #[test]
+    fn request_from_config_list_skips_unsupported_suites() {
+        init();
+        let unusable = KeyConfig::new(KEY_ID + 1, KEM, SYMMETRIC.to_vec()).unwrap();
+        let mut encoded = KeyConfig::encode_list(&[unusable]).unwrap();
+        let suites_start = encoded.len() - SYMMETRIC.len() * size_of::<[u16; 2]>();
+        encoded[suites_start..].fill(0);
+        assert!(matches!(
+            ClientRequest::from_encoded_config_list(&encoded),
+            Err(Error::Unsupported)
+        ));
+
+        encoded.extend(KeyConfig::encode_list(&[make_config()]).unwrap());
+        assert_eq!(selected_config(&encoded), (KEY_ID, KEM));
+    }
+
+    #[test]
+    fn request_from_config_list_rejects_truncated_entries() {
+        init();
+        let valid = KeyConfig::encode_list(&[make_config()]).unwrap();
+        let [high, low] = u16::from(Kem::XWing).to_be_bytes();
+        for tail in [&[0, 1][..], &[0, 3, KEY_ID, high, low]] {
+            let mut encoded = valid.clone();
+            encoded.extend_from_slice(tail);
+            assert!(matches!(
+                ClientRequest::from_encoded_config_list(&encoded),
+                Err(Error::Truncated)
+            ));
+        }
+    }
+
+    #[test]
+    fn request_from_config_list_rejects_extra_bytes_in_entry() {
+        init();
+        let config = make_config();
+        let mut encoded = KeyConfig::encode_list(&[&config]).unwrap();
+        let mut extra = config.encode().unwrap();
+        extra.push(0);
+        encoded.extend_from_slice(&u16::try_from(extra.len()).unwrap().to_be_bytes());
+        encoded.extend(extra);
+        assert!(matches!(
+            ClientRequest::from_encoded_config_list(&encoded),
+            Err(Error::Format)
+        ));
     }
 }

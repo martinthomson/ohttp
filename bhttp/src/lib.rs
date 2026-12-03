@@ -22,7 +22,7 @@ pub use err::Error;
 use err::Res;
 use parse::{COLON, COMMA, index_of, trim_ows};
 #[cfg(feature = "http")]
-use parse::{CR, SEMICOLON, SLASH, SP, downcase, is_ows, read_line, split_at};
+use parse::{CR, SEMICOLON, SLASH, SP, downcase, is_ows, read_bytes, read_line, split_at};
 use rw::{read_varint, read_vec, write_len, write_varint, write_vec};
 
 use crate::parse::{is_valid_name, is_valid_value};
@@ -30,6 +30,8 @@ use crate::parse::{is_valid_name, is_valid_value};
 #[cfg(feature = "http")]
 const CONTENT_LENGTH: &[u8] = b"content-length";
 const COOKIE: &[u8] = b"cookie";
+#[cfg(feature = "http")]
+const HOST: &[u8] = b"host";
 const TRANSFER_ENCODING: &[u8] = b"transfer-encoding";
 const CHUNKED: &[u8] = b"chunked";
 
@@ -115,6 +117,22 @@ pub enum Mode {
     IndeterminateLength,
 }
 
+impl Mode {
+    fn request_code(self) -> u8 {
+        match self {
+            Mode::KnownLength => 0,
+            Mode::IndeterminateLength => 2,
+        }
+    }
+
+    fn response_code(self) -> u8 {
+        match self {
+            Mode::KnownLength => 1,
+            Mode::IndeterminateLength => 3,
+        }
+    }
+}
+
 impl TryFrom<u64> for Mode {
     type Error = Error;
     fn try_from(t: u64) -> Result<Self, Self::Error> {
@@ -125,6 +143,12 @@ impl TryFrom<u64> for Mode {
         }
     }
 }
+
+/// What each field adds to the size of a field section, on top of its name and value.
+/// This is the same allowance that HTTP/2 and HTTP/3 make; see
+/// [Section 4.2.2 of RFC 9114](https://datatracker.ietf.org/doc/html/rfc9114#section-4.2.2).
+#[cfg(feature = "stream")]
+const FIELD_OVERHEAD: usize = 32;
 
 /// A single HTTP field.
 pub struct Field {
@@ -152,6 +176,13 @@ impl Field {
     #[must_use]
     pub fn value(&self) -> &[u8] {
         &self.value
+    }
+
+    /// The size of this field, for the purposes of limiting the size of a field section.
+    /// This is the length of the name and value, plus `FIELD_OVERHEAD`.
+    #[cfg(feature = "stream")]
+    fn size(&self) -> usize {
+        self.name.len() + self.value.len() + FIELD_OVERHEAD
     }
 
     #[cfg(feature = "http")]
@@ -266,6 +297,26 @@ impl FieldSection {
     #[must_use]
     pub fn fields(&self) -> &[Field] {
         &self.0
+    }
+
+    /// Get the value of the Host field, if present.
+    /// This matches the field name case-insensitively.
+    ///
+    /// # Errors
+    /// `Error::InvalidField` if there is more than one Host field
+    /// (RFC 9112, Section 3.2).
+    #[cfg(feature = "http")]
+    fn host(&self) -> Res<Option<&[u8]>> {
+        let mut hosts = self
+            .0
+            .iter()
+            .filter(|f| f.name.eq_ignore_ascii_case(HOST))
+            .map(|f| &f.value[..]);
+        let host = hosts.next();
+        if hosts.next().is_some() {
+            return Err(Error::InvalidField);
+        }
+        Ok(host)
     }
 
     #[must_use]
@@ -434,7 +485,7 @@ impl FieldSection {
     /// including those that might affect framing.
     #[cfg(feature = "http")]
     pub fn write_http(&self, w: &mut impl io::Write) -> Res<()> {
-        for f in &self.0 {
+        for f in self.fields() {
             f.write_http(w)?;
         }
         w.write_all(b"\r\n")?;
@@ -450,6 +501,7 @@ impl FieldSection {
     pub fn write_http_safe(&self, w: &mut impl io::Write) -> Res<()> {
         let keep = |f: &&Field| {
             !f.is_framing()
+                && !f.name.eq_ignore_ascii_case(HOST)
                 && !Self::CONNECTION_SPECIFIC
                     .iter()
                     .any(|n| f.name.eq_ignore_ascii_case(n))
@@ -539,6 +591,54 @@ impl ControlData {
         }
     }
 
+    /// Remove any userinfo from an authority, leaving `host[:port]`.
+    /// RFC 9110, Section 4.2.4 forbids sending userinfo in http(s) URIs.
+    /// A host cannot contain '@', so everything up to the last '@' is userinfo.
+    #[cfg(feature = "http")]
+    fn strip_userinfo(authority: &[u8]) -> &[u8] {
+        authority.rsplit(|b| *b == b'@').next().unwrap_or(authority)
+    }
+
+    /// Extract the normalized authority (host and non-default port) from a URL.
+    /// Any userinfo is discarded.
+    #[cfg(feature = "http")]
+    fn url_authority(url: &Url) -> String {
+        url.host_str().map_or_else(String::new, |host| {
+            let mut authority = String::from(host);
+            if let Some(port) = url.port() {
+                authority.push(':');
+                authority.push_str(&port.to_string());
+            }
+            authority
+        })
+    }
+
+    /// Validate the value of a Host field and return it in normalized form,
+    /// as it would appear if it were part of an absolute-form request target.
+    ///
+    /// The value must be `uri-host [ ":" port ]` (RFC 9110, Section 7.2).
+    /// Userinfo, paths, queries, fragments, and whitespace are rejected,
+    /// so that the authority can't be made to differ from the Host field
+    /// when the request is written out.
+    #[cfg(feature = "http")]
+    fn parse_host(scheme: &[u8], host: &[u8]) -> Res<Vec<u8>> {
+        // Characters from RFC 3986 `IP-literal`, `IPv4address`, and `reg-name`,
+        // plus ':' for the port.  Notably, this excludes '/', '?', '#', '@', and SP.
+        let valid = |b: &u8| b.is_ascii_alphanumeric() || b"-._~%!$&'()*+,;=:[]".contains(b);
+        if host.is_empty() || !host.iter().all(valid) {
+            return Err(Error::InvalidField);
+        }
+        let scheme = std::str::from_utf8(scheme).map_err(|_| Error::InvalidField)?;
+        // `valid` ensures that this is ASCII.
+        let host = std::str::from_utf8(host).map_err(|_| Error::InvalidField)?;
+        let parsed = Url::parse(&format!("{scheme}://{host}/"))?;
+        let authority = Self::url_authority(&parsed);
+        if authority.is_empty() {
+            return Err(Error::InvalidField);
+        }
+        Ok(authority.into_bytes())
+    }
+
     #[cfg(feature = "http")]
     pub fn read_http(line: Vec<u8>) -> Res<Self> {
         //  request-line = method SP request-target SP HTTP-version
@@ -554,14 +654,7 @@ impl ControlData {
             // Now try to parse the URL.
             let url_str = String::from_utf8(b)?;
             let parsed = Url::parse(&url_str)?;
-            let authority = parsed.host_str().map_or_else(String::new, |host| {
-                let mut authority = String::from(host);
-                if let Some(port) = parsed.port() {
-                    authority.push(':');
-                    authority.push_str(&port.to_string());
-                }
-                authority
-            });
+            let authority = Self::url_authority(&parsed);
             let mut path = String::from(parsed.path());
             if let Some(q) = parsed.query() {
                 path.push('?');
@@ -620,12 +713,11 @@ impl ControlData {
     }
 
     #[must_use]
-    fn code(&self, mode: Mode) -> u64 {
-        match (self, mode) {
-            (Self::Request { .. }, Mode::KnownLength) => 0,
-            (Self::Response(_), Mode::KnownLength) => 1,
-            (Self::Request { .. }, Mode::IndeterminateLength) => 2,
-            (Self::Response(_), Mode::IndeterminateLength) => 3,
+    fn code(&self, mode: Mode) -> u8 {
+        if self.is_request() {
+            mode.request_code()
+        } else {
+            mode.response_code()
         }
     }
 
@@ -661,7 +753,7 @@ impl ControlData {
                 if !authority.is_empty() {
                     w.write_all(scheme)?;
                     w.write_all(b"://")?;
-                    w.write_all(authority)?;
+                    w.write_all(Self::strip_userinfo(authority))?;
                 }
                 w.write_all(path)?;
                 w.write_all(b" HTTP/1.1\r\n")?;
@@ -856,8 +948,16 @@ impl Message {
     }
 
     /// Construct a minimal response message.
+    ///
+    /// # Panics
+    /// If `status` is informational (1xx),
+    /// as that cannot be the final status code of a response.
     #[must_use]
     pub fn response(status: StatusCode) -> Self {
+        assert!(
+            !status.informational(),
+            "informational status cannot be the final status of a response"
+        );
         Self {
             informational: Vec::new(),
             header: Header::from(ControlData::Response(status)),
@@ -934,8 +1034,7 @@ impl Message {
             if count == 0 {
                 return Ok(content);
             }
-            let mut buf = vec![0; count];
-            r.borrow_mut().read_exact(&mut buf)?;
+            let mut buf = read_bytes(r, count)?;
             if !read_line(r)?.is_empty() {
                 return Err(Error::Missing(CR));
             }
@@ -943,9 +1042,35 @@ impl Message {
         }
     }
 
+    /// Populate the authority from the Host field, as needed.
+    #[cfg(feature = "http")]
+    fn update_authority(control: &mut ControlData, hfields: &FieldSection) -> Res<()> {
+        let ControlData::Request {
+            ref scheme,
+            ref mut authority,
+            ..
+        } = *control
+        else {
+            return Ok(());
+        };
+        let Some(host) = hfields.host()? else {
+            return if authority.is_empty() {
+                Err(Error::MissingHost)
+            } else {
+                Ok(())
+            };
+        };
+        let host = ControlData::parse_host(scheme, host)?;
+        if authority.is_empty() {
+            *authority = host;
+        } else if host != *authority {
+            return Err(Error::InvalidField);
+        }
+        Ok(())
+    }
+
     /// Read an HTTP/1.1 message.
     #[cfg(feature = "http")]
-    #[allow(clippy::read_zero_byte_vec)] // https://github.com/rust-lang/rust-clippy/issues/9274
     pub fn read_http<T, R>(r: &mut T) -> Res<Self>
     where
         T: BorrowMut<R> + ?Sized,
@@ -962,6 +1087,7 @@ impl Message {
         }
 
         let mut hfields = FieldSection::read_http(r)?;
+        Self::update_authority(&mut control, &hfields)?;
 
         let (content, trailer) = if control.status().is_some_and(StatusCode::has_no_body) {
             // 204 and 304 have no body, no matter what Content-Length says.
@@ -976,10 +1102,7 @@ impl Message {
             if let Some(cl) = hfields.get(CONTENT_LENGTH) {
                 let cl_str = String::from_utf8(Vec::from(cl))?;
                 let cl_int = cl_str.parse::<usize>()?;
-                if cl_int > 0 {
-                    content.resize(cl_int, 0);
-                    r.borrow_mut().read_exact(&mut content)?;
-                }
+                content = read_bytes(r, cl_int)?;
             } else {
                 // Note that for a request, the spec states that the content is
                 // empty, but this just reads all input like for a response.
@@ -997,12 +1120,34 @@ impl Message {
         })
     }
 
+    #[cfg(feature = "http")]
+    fn write_host(&self, w: &mut impl io::Write) -> Res<()> {
+        if self.control().is_request() {
+            let host = match self.header.control.authority() {
+                Some(auth) => ControlData::strip_userinfo(auth),
+                None => self.header.host()?.ok_or(Error::MissingHost)?,
+            };
+            w.write_all(b"host: ")?;
+            w.write_all(host)?;
+            w.write_all(b"\r\n")?;
+        }
+        Ok(())
+    }
+
     /// Write out an HTTP/1.1 message.
     ///
-    /// The framing of the message is determined by its content and trailers:
-    /// chunked transfer coding is used if there are trailers, otherwise
-    /// `Content-Length` describes any content.  Any `Content-Length` and
-    /// `Transfer-Encoding` fields in the message are not written out.
+    /// This always writes a request in authority form, without userinfo.
+    /// Other changes are made to protect consumers from critical errors:
+    ///
+    /// * `Host` fields are written based on the message authority.
+    ///
+    /// * The framing of the message is determined by trailers and content:
+    ///   chunked transfer coding is used if there are trailers, otherwise
+    ///   `Content-Length` describes any content.  Any `Content-Length` and
+    ///   `Transfer-Encoding` fields in the message are not written out.
+    ///
+    /// * Connection-specific fields are not written out;
+    ///   see [`FieldSection::CONNECTION_SPECIFIC`] for a list of these.
     #[cfg(feature = "http")]
     pub fn write_http(&self, w: &mut impl io::Write) -> Res<()> {
         for info in &self.informational {
@@ -1010,6 +1155,8 @@ impl Message {
             info.fields().write_http_safe(w)?;
         }
         self.header.control.write_http(w)?;
+
+        self.write_host(w)?;
         let chunked = !self.trailer.is_empty();
         if chunked {
             w.write_all(b"transfer-encoding: chunked\r\n")?;
@@ -1017,6 +1164,7 @@ impl Message {
             write!(w, "content-length: {}\r\n", self.content.len())?;
         }
         self.header.write_http_safe(w)?;
+
         if let ControlData::Response(status) = self.header.control
             && status.has_no_body()
         {

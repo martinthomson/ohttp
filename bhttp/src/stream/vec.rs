@@ -109,6 +109,13 @@ pub fn read_vec<S>(src: S) -> ReadVec<S> {
     }
 }
 
+/// Read a vector, which cannot be longer than `limit`.
+pub async fn read_limited_vec<S: AsyncRead + Unpin>(src: S, limit: usize) -> Res<Option<Vec<u8>>> {
+    let mut v = read_vec(src);
+    v.limit(u64::try_from(limit).unwrap_or(u64::MAX));
+    v.await
+}
+
 #[cfg(test)]
 mod test {
 

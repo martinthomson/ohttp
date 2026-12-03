@@ -44,6 +44,10 @@ impl Config {
         self.aead
     }
 
+    pub(crate) fn ciphertext_len(self, plaintext_len: usize) -> Res<usize> {
+        self.aead.ciphertext_len(plaintext_len)
+    }
+
     pub fn supported(self) -> bool {
         matches!(
             self.kem,

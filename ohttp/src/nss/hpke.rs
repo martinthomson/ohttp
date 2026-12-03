@@ -11,7 +11,7 @@ pub use sys::{HpkeAeadId as AeadId, HpkeKdfId as KdfId, HpkeKemId as KemId};
 use super::{
     super::hpke::{Aead, Kdf, Kem},
     err::{Error, sec::SEC_ERROR_INVALID_ARGS, secstatus_to_res},
-    p11::{Item, PrivateKey, PublicKey, Slot, SymKey, sys},
+    p11::{Item, PrivateKey, PublicKey, Slot, SymKey, c_int_len, sys},
 };
 use crate::{
     crypto::{Decrypt, Encrypt},
@@ -41,6 +41,12 @@ impl Config {
 
     pub fn aead(self) -> Aead {
         self.aead
+    }
+
+    pub(crate) fn ciphertext_len(self, plaintext_len: usize) -> Res<usize> {
+        let len = self.aead.ciphertext_len(plaintext_len)?;
+        c_int_len(len)?;
+        Ok(len)
     }
 
     pub fn supported(self) -> bool {
@@ -150,6 +156,8 @@ impl HpkeS {
 
 impl Encrypt for HpkeS {
     fn seal(&mut self, aad: &[u8], pt: &[u8]) -> Res<Vec<u8>> {
+        self.config.ciphertext_len(pt.len())?;
+        c_int_len(aad.len())?;
         let mut out: *mut sys::SECItem = null_mut();
         secstatus_to_res(unsafe {
             sys::PK11_HPKE_Seal(
@@ -235,6 +243,8 @@ impl HpkeR {
 
 impl Decrypt for HpkeR {
     fn open(&mut self, aad: &[u8], ct: &[u8]) -> Res<Vec<u8>> {
+        c_int_len(ct.len())?;
+        c_int_len(aad.len())?;
         let mut out: *mut sys::SECItem = null_mut();
         secstatus_to_res(unsafe {
             sys::PK11_HPKE_Open(
@@ -346,6 +356,18 @@ mod test {
     const INFO: &[u8] = b"info";
     const AAD: &[u8] = b"aad";
     const PT: &[u8] = b"message";
+
+    #[test]
+    fn ciphertext_length_limit() {
+        let config = Config::default();
+        let max = usize::try_from(std::ffi::c_int::MAX).unwrap();
+        let max_plaintext_len = max - config.aead().n_t();
+        assert_eq!(config.ciphertext_len(max_plaintext_len).unwrap(), max);
+        assert!(matches!(
+            config.ciphertext_len(max_plaintext_len + 1),
+            Err(crate::Error::Internal)
+        ));
+    }
 
     #[allow(clippy::similar_names)] // for sk_x and pk_x
     #[test]
