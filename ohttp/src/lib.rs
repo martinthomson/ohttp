@@ -113,7 +113,7 @@ impl ClientRequest {
     /// See `KeyConfig::decode_list` for the structure details.
     pub fn from_encoded_config_list(encoded_config_list: &[u8]) -> Res<Self> {
         let mut preferred: Option<KeyConfig> = None;
-        KeyConfig::visit_list(encoded_config_list, |config| {
+        KeyConfig::decode_each(encoded_config_list, |config| {
             if preferred
                 .as_ref()
                 .is_none_or(|current| config.is_preferred(current))
@@ -792,7 +792,7 @@ mod test {
         let res = ClientRequest::from_encoded_config_list(&encoded_config_list);
         assert!(matches!(res, Err(Error::Io(_))));
     }
-  
+
     fn selected_config(encoded: &[u8]) -> (KeyId, Kem) {
         let client = ClientRequest::from_encoded_config_list(encoded).unwrap();
         let (request, _) = client.encapsulate(REQUEST).unwrap();

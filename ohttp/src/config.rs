@@ -231,7 +231,7 @@ impl KeyConfig {
 
     /// Decode a list of key configurations, passing each to `f`.
     /// Unsupported configurations are dropped silently.
-    pub fn decode_each(encoded_list: &[u8], mut f: impl FnMut(Self)) -> Res<()> {
+    pub fn decode_each(mut encoded: &[u8], mut f: impl FnMut(Self)) -> Res<()> {
         while !encoded.is_empty() {
             let len = usize::from(encoded.read_u16::<NetworkEndian>()?);
             let (config, rest) = encoded.split_at_checked(len).ok_or(Error::Truncated)?;
