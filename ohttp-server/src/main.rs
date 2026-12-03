@@ -1,10 +1,12 @@
 #![deny(warnings, clippy::pedantic)]
 
 use std::{
+    future::poll_fn,
     io::{self, Cursor},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    task::Poll,
     time::Duration,
 };
 
@@ -21,7 +23,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpListener,
     task::yield_now,
-    time::timeout,
+    time::{Instant, timeout_at},
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_stream::wrappers::TcpListenerStream;
@@ -232,14 +234,27 @@ fn negotiate_tls<I: AsyncRead + AsyncWrite + Unpin>(
                     biased;
                     Some(result) = pending.next(), if !pending.is_empty() => {
                         match result {
-                            Ok(Ok(stream)) => break Ok(stream),
-                            Ok(Err(error)) => log::debug!("TLS handshake failed: {error}"),
-                            Err(_) => log::debug!("TLS handshake timed out"),
+                            Ok(Some(Ok(stream))) => break Ok(stream),
+                            Ok(Some(Err(error))) => log::debug!("TLS handshake failed: {error}"),
+                            Ok(None) | Err(_) => log::debug!("TLS handshake timed out"),
                         }
                     }
                     connection = async { incoming.as_mut()?.next().await }, if accepting => {
                         match connection {
-                            Some(Ok(stream)) => pending.push(timeout(deadline, acceptor.accept(stream))),
+                            Some(Ok(stream)) => {
+                                let expires = Instant::now() + deadline;
+                                let mut accept = acceptor.accept(stream);
+                                // The timeout can poll TLS first even when its timer is ready.
+                                let handshake = timeout_at(expires, poll_fn(move |cx| {
+                                    if Instant::now() >= expires {
+                                        return Poll::Ready(None);
+                                    }
+                                    std::pin::Pin::new(&mut accept).poll(cx).map(|result| {
+                                        (Instant::now() < expires).then_some(result)
+                                    })
+                                }));
+                                pending.push(handshake);
+                            }
                             Some(Err(error)) if matches!(
                                 error.kind(),
                                 io::ErrorKind::ConnectionAborted
@@ -630,5 +645,41 @@ mod tests {
             Ok(Some(Err(error))) if error.kind() == io::ErrorKind::PermissionDenied
         ));
         assert!(incoming.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handshake_finishing_after_deadline_is_discarded() {
+        use futures_util::{StreamExt, pin_mut, stream};
+        use rustls::pki_types::ServerName;
+        use tokio::{
+            io::duplex,
+            time::{advance, timeout},
+        };
+
+        use super::{Duration, TLS_HANDSHAKE_TIMEOUT, negotiate_tls};
+
+        let (acceptor, connector) = tls_test_endpoints();
+        let (stalled, _stalled_peer) = duplex(64);
+        let (ready, peer) = duplex(16 * 1024);
+        let sockets = stream::iter([Ok(stalled), Ok(ready)]);
+        let incoming = negotiate_tls(sockets, acceptor, TLS_HANDSHAKE_TIMEOUT);
+        pin_mut!(incoming);
+        let mut next = incoming.next();
+        let connect = connector.connect(ServerName::try_from("localhost").unwrap(), peer);
+        pin_mut!(connect);
+        let watchdog = Duration::from_secs(5);
+        let _client = timeout(watchdog, async {
+            tokio::select! {
+                biased;
+                client = &mut connect => client.unwrap(),
+                _ = &mut next => panic!("the server completed before the client"),
+            }
+        })
+        .await
+        .unwrap();
+
+        // The client sent Finished. The server has yet to read it.
+        advance(TLS_HANDSHAKE_TIMEOUT).await;
+        assert!(timeout(watchdog, next).await.unwrap().is_none());
     }
 }
