@@ -423,19 +423,16 @@ mod tests {
         TlsAcceptor::from(Arc::new(config))
     }
 
-    #[tokio::test]
-    async fn handshake_completes_while_earlier_peer_stalls() {
-        use std::{sync::Arc, time::Duration};
+    fn tls_test_endpoints() -> (tokio_rustls::TlsAcceptor, tokio_rustls::TlsConnector) {
+        use std::sync::Arc;
 
-        use futures_util::{StreamExt, pin_mut, stream};
         use rustls::{
             ClientConfig, RootCertStore,
-            pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
+            pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
         };
-        use tokio::{io::duplex, time::timeout};
         use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-        use super::{negotiate_tls, tls_config_builder};
+        use super::tls_config_builder;
 
         // These credentials are public fixtures for the in-memory handshake.
         let pem = include_bytes!("../testdata/localhost-test.pem");
@@ -459,7 +456,20 @@ mod tests {
             .with_root_certificates(roots)
             .with_no_client_auth(),
         ));
+        (acceptor, connector)
+    }
 
+    #[tokio::test]
+    async fn handshake_completes_while_earlier_peer_stalls() {
+        use std::time::Duration;
+
+        use futures_util::{StreamExt, pin_mut, stream};
+        use rustls::pki_types::ServerName;
+        use tokio::{io::duplex, time::timeout};
+
+        use super::negotiate_tls;
+
+        let (acceptor, connector) = tls_test_endpoints();
         let (stalled, _stalled_peer) = duplex(64);
         let (ready, peer) = duplex(16 * 1024);
         let incoming = negotiate_tls(
@@ -476,6 +486,47 @@ mod tests {
         .unwrap();
         assert!(server.unwrap().is_ok());
         assert!(client.is_ok());
+    }
+
+    #[tokio::test]
+    async fn full_handshake_queue_drains_and_accepts_another() {
+        use std::time::Duration;
+
+        use futures_util::{StreamExt, TryStreamExt, future::try_join_all, stream};
+        use rustls::pki_types::ServerName;
+        use tokio::{io::duplex, sync::Notify, time::timeout};
+
+        use super::{MAX_PENDING_HANDSHAKES, negotiate_tls};
+
+        let (acceptor, connector) = tls_test_endpoints();
+        let client_count = MAX_PENDING_HANDSHAKES + 1;
+        let (sockets, peers): (Vec<_>, Vec<_>) =
+            (0..client_count).map(|_| duplex(16 * 1024)).unzip();
+        let queue_full = Notify::new();
+        let sockets = stream::iter(sockets).enumerate().map(|(index, socket)| {
+            if index + 1 == MAX_PENDING_HANDSHAKES {
+                queue_full.notify_one();
+            }
+            Ok(socket)
+        });
+        let server = negotiate_tls(sockets, acceptor, Duration::from_secs(60));
+        let clients = async {
+            queue_full.notified().await;
+            let name = ServerName::try_from("localhost").unwrap();
+            try_join_all(
+                peers
+                    .into_iter()
+                    .map(|peer| connector.connect(name.clone(), peer)),
+            )
+            .await
+        };
+        let (accepted, _) = timeout(Duration::from_secs(5), async {
+            tokio::try_join!(server.try_collect::<Vec<_>>(), clients)
+        })
+        .await
+        .expect("the full TLS queue should drain")
+        .unwrap();
+        assert_eq!(accepted.len(), client_count);
     }
 
     #[tokio::test]
@@ -551,14 +602,20 @@ mod tests {
     async fn fatal_accept_error_waits_for_pending_handshake() {
         let (stalled, peer) = duplex(64);
         let (report_fatal, fatal_seen) = oneshot::channel();
-        let connections = stream::iter([Ok(stalled), Err(io::ErrorKind::ConnectionAborted.into())])
-            .chain(stream::once(async {
-                report_fatal.send(()).unwrap();
-                Err(io::ErrorKind::PermissionDenied.into())
-            }))
-            .chain(stream::once(async {
-                panic!("polled after the fatal accept error")
-            }));
+        let connections = stream::iter([
+            Ok(stalled),
+            Err(io::ErrorKind::ConnectionAborted.into()),
+            Err(io::ErrorKind::ConnectionRefused.into()),
+            Err(io::ErrorKind::ConnectionReset.into()),
+            Err(io::ErrorKind::Interrupted.into()),
+        ])
+        .chain(stream::once(async {
+            report_fatal.send(()).unwrap();
+            Err(io::ErrorKind::PermissionDenied.into())
+        }))
+        .chain(stream::once(async {
+            panic!("polled after the fatal accept error")
+        }));
         let incoming = negotiate_tls(connections, test_acceptor(), Duration::from_secs(60));
         pin_mut!(incoming);
         let mut next = incoming.next();
