@@ -307,15 +307,16 @@ impl ClientResponse {
 
     /// Consume this object by decapsulating a response.
     pub fn decapsulate(self, enc_response: &[u8]) -> Res<Vec<u8>> {
-        let mid = entropy(self.hpke.config());
-        if mid >= enc_response.len() {
+        let config = self.hpke.config();
+        let mid = entropy(config);
+        if enc_response.len() < mid + config.aead().n_t() {
             return Err(Error::Truncated);
         }
         let (response_nonce, ct) = enc_response.split_at(mid);
         let mut aead = make_aead(
             Mode::Decrypt,
-            self.hpke.config(),
-            &export_secret(&self.hpke, LABEL_RESPONSE, self.hpke.config())?,
+            config,
+            &export_secret(&self.hpke, LABEL_RESPONSE, config)?,
             &self.enc,
             response_nonce,
         )?;
@@ -701,8 +702,10 @@ mod test {
 
         let enc_response = server_response.encapsulate(RESPONSE).unwrap();
 
-        let res = client_response.decapsulate(&enc_response[..cut]);
-        assert_truncated(res);
+        assert!(matches!(
+            client_response.decapsulate(&enc_response[..cut]),
+            Err(Error::Truncated)
+        ));
     }
 
     #[test]
