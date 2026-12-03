@@ -987,6 +987,11 @@ impl Message {
         self.content.extend_from_slice(d.as_ref());
     }
 
+    /// Replace the message content with an owned buffer.
+    pub fn set_content(&mut self, content: Vec<u8>) {
+        self.content = content;
+    }
+
     /// Access informational status responses.
     #[must_use]
     pub fn informational(&self) -> &[InformationalResponse] {
@@ -1254,4 +1259,12 @@ impl std::fmt::Debug for Message {
         self.write_http(&mut buf).map_err(|_| std::fmt::Error)?;
         write!(f, "{:?}", String::from_utf8_lossy(&buf))
     }
+}
+
+#[test]
+fn replace_message_content() {
+    let mut m = Message::response(StatusCode::OK);
+    m.write_content("a");
+    m.set_content(b"new".to_vec());
+    assert_eq!(m.content(), b"new");
 }
