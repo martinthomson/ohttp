@@ -20,7 +20,7 @@ mod rh;
 #[cfg(feature = "stream")]
 pub mod stream;
 
-use std::{cmp::max, convert::TryFrom, fmt::Write, io::Cursor, mem::size_of};
+use std::{cmp::max, fmt::Write, io::Cursor, mem::size_of};
 
 use byteorder::{NetworkEndian, WriteBytesExt};
 use crypto::{Decrypt, Encrypt};
@@ -30,9 +30,9 @@ use log::trace;
 use crate::nss::{
     PublicKey, SymKey,
     aead::{Aead, Mode, NONCE_LEN},
-    hkdf::{Hkdf, KeyMechanism},
+    fill_random,
+    hkdf::Hkdf,
     hpke::{Config as HpkeConfig, Exporter, HpkeR, HpkeS},
-    random,
 };
 #[cfg(feature = "stream")]
 use crate::stream::{ClientRequest as StreamClient, ServerRequest as ServerRequestStream};
@@ -43,11 +43,11 @@ pub use crate::{
 use crate::{err::Res, hpke::Aead as AeadId};
 #[cfg(feature = "rust-hpke")]
 use crate::{
-    rand::random,
+    rand::fill_random,
     rh::{
         SymKey,
         aead::{Aead, Mode, NONCE_LEN},
-        hkdf::{Hkdf, KeyMechanism},
+        hkdf::Hkdf,
         hpke::{Config as HpkeConfig, Exporter, HpkeR, HpkeS, PublicKey},
     },
 };
@@ -58,6 +58,8 @@ const INFO_REQUEST: &[u8] = b"message/bhttp request";
 const LABEL_RESPONSE: &[u8] = b"message/bhttp response";
 const INFO_KEY: &[u8] = b"key";
 const INFO_NONCE: &[u8] = b"nonce";
+/// The largest response nonce across the supported AEADs.
+const MAX_ENTROPY: usize = 32;
 
 /// The type of a key identifier.
 pub type KeyId = u8;
@@ -234,15 +236,19 @@ fn export_secret<E: Exporter>(exp: &E, label: &[u8], cfg: HpkeConfig) -> Res<Sym
 }
 
 fn make_aead(mode: Mode, cfg: HpkeConfig, secret: &SymKey, enc: &[u8], nonce: &[u8]) -> Res<Aead> {
-    let mut salt = enc.to_vec();
-    salt.extend_from_slice(nonce);
+    let mut salt = [0; hpke::Kem::XWing.n_enc() + MAX_ENTROPY];
+    let salt = salt
+        .get_mut(..enc.len() + nonce.len())
+        .ok_or(Error::Internal)?;
+    let (enc_salt, nonce_salt) = salt.split_at_mut(enc.len());
+    enc_salt.copy_from_slice(enc);
+    nonce_salt.copy_from_slice(nonce);
 
-    let hkdf = Hkdf::new(cfg.kdf());
-    let prk = hkdf.extract(&salt, secret)?;
-
-    let key = hkdf.expand_key(&prk, INFO_KEY, KeyMechanism::Aead(cfg.aead()))?;
-    let iv = hkdf.expand_data(&prk, INFO_NONCE, cfg.aead().n_n())?;
-    let nonce_base = <[u8; NONCE_LEN]>::try_from(iv).unwrap();
+    let (key, nonce_base) = Hkdf::new(cfg.kdf()).response_key(salt, secret, cfg.aead())?;
+    trace!(
+        "Response HKDF: salt={} secret={secret:?} key={key:?}",
+        Hex(salt)
+    );
 
     Aead::new(mode, cfg.aead(), &key, nonce_base)
 }
@@ -251,33 +257,36 @@ fn make_aead(mode: Mode, cfg: HpkeConfig, secret: &SymKey, enc: &[u8], nonce: &[
 /// The only way to obtain one of these is through `Server::decapsulate()`.
 #[cfg(feature = "server")]
 pub struct ServerResponse {
-    response_nonce: Vec<u8>,
+    response_nonce: [u8; MAX_ENTROPY],
+    nonce_len: usize,
     aead: Aead,
 }
 
 #[cfg(feature = "server")]
 impl ServerResponse {
     fn new(hpke: &HpkeR, enc: &[u8]) -> Res<Self> {
-        let response_nonce = random(entropy(hpke.config()));
+        let nonce_len = entropy(hpke.config());
+        let mut response_nonce = [0; MAX_ENTROPY];
+        let nonce = response_nonce.get_mut(..nonce_len).ok_or(Error::Internal)?;
+        fill_random(nonce);
         let aead = make_aead(
             Mode::Encrypt,
             hpke.config(),
             &export_secret(hpke, LABEL_RESPONSE, hpke.config())?,
             enc,
-            &response_nonce,
+            nonce,
         )?;
         Ok(Self {
             response_nonce,
+            nonce_len,
             aead,
         })
     }
 
     /// Consume this object by encapsulating a response.
     pub fn encapsulate(mut self, response: &[u8]) -> Res<Vec<u8>> {
-        let mut enc_response = self.response_nonce;
-        let mut ct = self.aead.seal(&[], response)?;
-        enc_response.append(&mut ct);
-        Ok(enc_response)
+        self.aead
+            .seal_with_prefix(&[], response, &self.response_nonce[..self.nonce_len])
     }
 }
 
@@ -307,15 +316,16 @@ impl ClientResponse {
 
     /// Consume this object by decapsulating a response.
     pub fn decapsulate(self, enc_response: &[u8]) -> Res<Vec<u8>> {
-        let mid = entropy(self.hpke.config());
-        if mid >= enc_response.len() {
+        let config = self.hpke.config();
+        let mid = entropy(config);
+        if enc_response.len() < mid + config.aead().n_t() {
             return Err(Error::Truncated);
         }
         let (response_nonce, ct) = enc_response.split_at(mid);
         let mut aead = make_aead(
             Mode::Decrypt,
-            self.hpke.config(),
-            &export_secret(&self.hpke, LABEL_RESPONSE, self.hpke.config())?,
+            config,
+            &export_secret(&self.hpke, LABEL_RESPONSE, config)?,
             &self.enc,
             response_nonce,
         )?;
@@ -382,6 +392,7 @@ mod test {
     use crate::{
         ClientRequest, Error, Hex, Hkdf, HpkeConfig, KeyConfig, KeyId, Mode, Server,
         config::SymmetricSuite,
+        crypto::Decrypt,
         err::Res,
         hpke::{Aead, Kdf, Kem},
         make_aead,
@@ -389,9 +400,10 @@ mod test {
 
     pub const KEY_ID: KeyId = 1;
     pub const KEM: Kem = Kem::X25519Sha256;
+    const CHACHA: SymmetricSuite = SymmetricSuite::new(Kdf::HkdfSha256, Aead::ChaCha20Poly1305);
     pub const SYMMETRIC: &[SymmetricSuite] = &[
         SymmetricSuite::new(Kdf::HkdfSha256, Aead::Aes128Gcm),
-        SymmetricSuite::new(Kdf::HkdfSha256, Aead::ChaCha20Poly1305),
+        CHACHA,
     ];
 
     pub const REQUEST: &[u8] = &[
@@ -450,27 +462,8 @@ mod test {
 
     #[test]
     fn request_response_kdf() {
-        init();
-
         for kdf in [Kdf::HkdfSha384, Kdf::HkdfSha512] {
-            if !super::HpkeConfig::new(KEM, kdf, Aead::Aes128Gcm).supported() {
-                continue;
-            }
-
-            let symmetric = vec![SymmetricSuite::new(kdf, Aead::Aes128Gcm)];
-            let server_config = KeyConfig::new(KEY_ID, KEM, symmetric).unwrap();
-            let server = Server::new(server_config).unwrap();
-            let encoded_config = server.config().encode().unwrap();
-
-            let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
-            let (enc_request, client_response) = client.encapsulate(REQUEST).unwrap();
-
-            let (request, server_response) = server.decapsulate(&enc_request).unwrap();
-            assert_eq!(&request[..], REQUEST);
-
-            let enc_response = server_response.encapsulate(RESPONSE).unwrap();
-            let response = client_response.decapsulate(&enc_response).unwrap();
-            assert_eq!(&response[..], RESPONSE);
+            request_response_suites(KEM, &[SymmetricSuite::new(kdf, Aead::Aes128Gcm)]);
         }
     }
 
@@ -481,11 +474,6 @@ mod test {
         const SECRET: &[u8] = &[0x0b; 22];
         const ENC: &[u8] = &[0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
         const RESPONSE_NONCE: &[u8] = &[0x08, 0x09, 0x0a, 0x0b, 0x0c];
-        const PRK: &[u8] = &[
-            0x07, 0x77, 0x09, 0x36, 0x2c, 0x2e, 0x32, 0xdf, 0x0d, 0xdc, 0x3f, 0x0d, 0xc4, 0x7b,
-            0xba, 0x63, 0x90, 0xb6, 0xc7, 0x3b, 0xb5, 0x0f, 0x9c, 0x31, 0x22, 0xec, 0x84, 0x4a,
-            0xd7, 0xc2, 0xb3, 0xe5,
-        ];
         const KEY: &[u8] = &[
             0x61, 0x22, 0x2c, 0x33, 0xc9, 0x32, 0xd7, 0x03, 0xe6, 0xfe, 0x96, 0x0d, 0xe7, 0x6a,
             0x38, 0x83,
@@ -506,13 +494,12 @@ mod test {
             make_aead(Mode::Decrypt, cfg, &secret, ENC, RESPONSE_NONCE).unwrap();
         });
 
-        assert!(log[0].starts_with("HKDF extract: salt="));
-        for secret in [ENC, RESPONSE_NONCE, SECRET, PRK, KEY] {
+        for secret in [ENC, RESPONSE_NONCE, SECRET, KEY] {
             let secret = format!("{}", AlwaysHex(secret));
             assert_eq!(
                 log.iter().any(|line| line.contains(&secret)),
                 cfg!(feature = "unsafe-print-secrets"),
-                "{secret} found in {log:x?}"
+                "unexpected presence or absence of {secret} in the trace"
             );
         }
     }
@@ -527,40 +514,120 @@ mod test {
         (Server::new(server_config).unwrap(), client)
     }
 
+    #[test]
+    fn response_key_derivation() {
+        init();
+        let secret = Hkdf::import_ikm(&[0x0b; 22]).unwrap();
+        let enc = [0, 1, 2, 3, 4, 5, 6, 7];
+        let nonce = [8, 9, 10, 11, 12];
+        // RFC 5869 example inputs with the RFC 9458 response labels.
+        for (kdf, algorithm, expected) in [
+            (
+                Kdf::HkdfSha256,
+                Aead::Aes128Gcm,
+                [
+                    0x60, 0xe0, 0x4d, 0x68, 0x70, 0x0b, 0x56, 0xed, 0x46, 0x4a, 0x78, 0x27, 0x64,
+                    0xc1, 0x6d, 0xcc, 0x7e, 0x34, 0x50,
+                ],
+            ),
+            (
+                Kdf::HkdfSha256,
+                Aead::Aes256Gcm,
+                [
+                    0xae, 0xf9, 0x47, 0x5f, 0x3b, 0x35, 0xb8, 0x8a, 0x8c, 0x30, 0x76, 0x2b, 0x5b,
+                    0x1a, 0xd8, 0x4d, 0x58, 0xb2, 0xea,
+                ],
+            ),
+            (
+                Kdf::HkdfSha256,
+                Aead::ChaCha20Poly1305,
+                [
+                    0xe5, 0x5a, 0xb6, 0xd5, 0xcd, 0x7e, 0x02, 0x3b, 0xf8, 0x58, 0x10, 0xd4, 0xcc,
+                    0x47, 0xb8, 0xa2, 0x27, 0xbc, 0xed,
+                ],
+            ),
+            (
+                Kdf::HkdfSha384,
+                Aead::Aes128Gcm,
+                [
+                    0x25, 0x89, 0xf5, 0x91, 0xa2, 0x39, 0x6c, 0x34, 0xc7, 0x0c, 0x6d, 0xc8, 0xf5,
+                    0x21, 0x59, 0x21, 0x14, 0x0e, 0x24,
+                ],
+            ),
+            (
+                Kdf::HkdfSha512,
+                Aead::Aes128Gcm,
+                [
+                    0xa4, 0x91, 0x44, 0x26, 0xdd, 0xc5, 0xb0, 0x88, 0xe7, 0x4f, 0x3f, 0x3d, 0xc7,
+                    0x65, 0x8e, 0x4e, 0x0e, 0xb6, 0x26,
+                ],
+            ),
+        ] {
+            let cfg = HpkeConfig::new(KEM, kdf, algorithm);
+            let mut seal = make_aead(Mode::Encrypt, cfg, &secret, &enc, &nonce).unwrap();
+            let wire = seal.seal_with_prefix(&[], RESPONSE, &nonce).unwrap();
+            assert_eq!(&wire[..nonce.len()], nonce);
+            assert_eq!(&wire[nonce.len()..], expected, "{kdf:?} {algorithm:?}");
+
+            let mut open = make_aead(Mode::Decrypt, cfg, &secret, &enc, &nonce).unwrap();
+            assert_eq!(open.open(&[], &expected).unwrap(), RESPONSE);
+        }
+    }
+
     /// Run a full request/response round trip using the given KEM.
     /// Does nothing if the backend doesn't support that KEM.
     fn request_response_kem(kem: Kem) {
+        request_response_suites(kem, SYMMETRIC);
+    }
+
+    fn request_response_suites(kem: Kem, suites: &[SymmetricSuite]) {
         init();
 
-        if !HpkeConfig::new(kem, Kdf::HkdfSha256, Aead::Aes128Gcm).supported() {
-            trace!("{kem:?} not supported, skipping");
-            return;
-        }
+        let server_config = match KeyConfig::new(KEY_ID, kem, suites.to_vec()) {
+            Ok(config) => config,
+            Err(Error::Unsupported) => return,
+            Err(error) => panic!("could not create {kem:?} configuration: {error}"),
+        };
+        round_trip_payloads(server_config, REQUEST, RESPONSE);
+    }
 
-        let server_config = KeyConfig::new(KEY_ID, kem, Vec::from(SYMMETRIC)).unwrap();
+    fn round_trip_payloads(server_config: KeyConfig, request: &[u8], response: &[u8]) {
+        let kem = server_config.kem;
         let server = Server::new(server_config).unwrap();
         let encoded_config = server.config().encode().unwrap();
         trace!("{kem:?} Config: {}", Hex(&encoded_config));
 
         let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
-        let (enc_request, client_response) = client.encapsulate(REQUEST).unwrap();
-        trace!("Request: {}", Hex(REQUEST));
+        let aead = client.config.aead();
+        let (enc_request, client_response) = client.encapsulate(request).unwrap();
+        trace!("Request: {}", Hex(request));
         trace!("{kem:?} Encapsulated Request: {}", Hex(&enc_request));
 
-        let (request, server_response) = server.decapsulate(&enc_request).unwrap();
-        assert_eq!(&request[..], REQUEST);
+        let (clear, server_response) = server.decapsulate(&enc_request).unwrap();
+        assert_eq!(clear, request);
 
-        let enc_response = server_response.encapsulate(RESPONSE).unwrap();
+        let enc_response = server_response.encapsulate(response).unwrap();
+        let overhead = aead.n_n().max(aead.n_k()) + aead.n_t();
+        assert_eq!(enc_response.len(), response.len() + overhead);
         trace!("{kem:?} Encapsulated Response: {}", Hex(&enc_response));
 
-        let response = client_response.decapsulate(&enc_response).unwrap();
-        assert_eq!(&response[..], RESPONSE);
-        trace!("Response: {}", Hex(RESPONSE));
+        let opened = client_response.decapsulate(&enc_response).unwrap();
+        assert_eq!(opened, response);
+        trace!("Response: {}", Hex(response));
+    }
+
+    #[cfg(feature = "rust-hpke")]
+    #[test]
+    fn request_response_xwing_chacha() {
+        init();
+        let config = KeyConfig::new(KEY_ID, Kem::XWing, vec![CHACHA]).unwrap();
+        round_trip_payloads(config, REQUEST, RESPONSE);
     }
 
     #[test]
     fn request_response() {
         request_response_kem(KEM);
+        request_response_suites(KEM, &[CHACHA]);
     }
 
     #[test]
@@ -581,6 +648,12 @@ mod test {
     #[test]
     fn request_response_xwing() {
         request_response_kem(Kem::XWing);
+    }
+
+    #[test]
+    fn empty_payload_round_trip() {
+        init();
+        round_trip_payloads(make_config(), &[], &[]);
     }
 
     #[test]
@@ -637,6 +710,13 @@ mod test {
 
         let mut response = server_response.encapsulate(RESPONSE).unwrap();
         *response.last_mut().unwrap() ^= 1;
+        assert!(client_response.decapsulate(&response).is_err());
+
+        let client = ClientRequest::from_encoded_config(&encoded).unwrap();
+        let (request, client_response) = client.encapsulate(REQUEST).unwrap();
+        let (_, server_response) = server.decapsulate(&request).unwrap();
+        let mut response = server_response.encapsulate(RESPONSE).unwrap();
+        response[0] ^= 1; // The response nonce precedes the ciphertext.
         assert!(client_response.decapsulate(&response).is_err());
     }
 
@@ -701,8 +781,10 @@ mod test {
 
         let enc_response = server_response.encapsulate(RESPONSE).unwrap();
 
-        let res = client_response.decapsulate(&enc_response[..cut]);
-        assert_truncated(res);
+        assert!(matches!(
+            client_response.decapsulate(&enc_response[..cut]),
+            Err(Error::Truncated)
+        ));
     }
 
     #[test]

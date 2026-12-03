@@ -54,7 +54,7 @@ impl Kem {
     }
 
     #[must_use]
-    pub fn n_enc(self) -> usize {
+    pub const fn n_enc(self) -> usize {
         match self {
             Self::X25519Sha256 => 32,
             Self::P256Sha256 => 65,

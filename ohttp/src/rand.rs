@@ -6,7 +6,7 @@
 
 use ::rand::{Rng as _, rand_core::UnwrapErr, rngs::SysRng};
 
-/// Generate a randomized buffer.
+/// Fill a buffer with random bytes.
 ///
 /// This reads from the operating system on every call.  A generator that
 /// keeps its state in the process, like `rand::rng()`, is not reseeded after
@@ -16,9 +16,6 @@ use ::rand::{Rng as _, rand_core::UnwrapErr, rngs::SysRng};
 /// # Panics
 ///
 /// If the operating system cannot provide randomness.
-#[must_use]
-pub fn random(size: usize) -> Vec<u8> {
-    let mut buf = vec![0; size];
-    UnwrapErr(SysRng).fill_bytes(&mut buf);
-    buf
+pub fn fill_random(buf: &mut [u8]) {
+    UnwrapErr(SysRng).fill_bytes(buf);
 }
