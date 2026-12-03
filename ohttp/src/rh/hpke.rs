@@ -79,7 +79,7 @@ macro_rules! hpke_kems {
         #[allow(clippy::large_enum_variant)]
         #[derive(Clone)]
         pub enum PublicKey {
-            $( $variant(<$kem as KemTrait>::PublicKey), )*
+            $( $variant(Box<<$kem as KemTrait>::PublicKey>), )*
         }
 
         /// The keys are zeroized on drop, but moving or cloning one leaves a copy
@@ -115,7 +115,8 @@ macro_rules! hpke_kems {
                 Ok(match kem {
                     $(
                         $kem_id => {
-                            PublicKey::$variant(<$kem as KemTrait>::PublicKey::from_bytes(k)?)
+                            let pk = <$kem as KemTrait>::PublicKey::from_bytes(k)?;
+                            PublicKey::$variant(Box::new(pk))
                         }
                     )*
                 })
@@ -129,7 +130,7 @@ macro_rules! hpke_kems {
                 $(
                     $kem_id => {
                         let (sk, pk) = <$kem>::gen_keypair();
-                        (PrivateKey::$variant(Arc::new(sk)), PublicKey::$variant(pk))
+                        (PrivateKey::$variant(Arc::new(sk)), PublicKey::$variant(Box::new(pk)))
                     }
                 )*
             };
@@ -143,7 +144,7 @@ macro_rules! hpke_kems {
                 $(
                     $kem_id => {
                         let (sk, pk) = <$kem>::derive_keypair(ikm);
-                        (PrivateKey::$variant(Arc::new(sk)), PublicKey::$variant(pk))
+                        (PrivateKey::$variant(Arc::new(sk)), PublicKey::$variant(Box::new(pk)))
                     }
                 )*
             };

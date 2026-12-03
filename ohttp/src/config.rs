@@ -229,27 +229,29 @@ impl KeyConfig {
         })
     }
 
-    /// Decode a list of key configurations.
-    /// This only returns the valid and supported key configurations;
-    /// unsupported configurations are dropped silently.
-    pub fn decode_list(encoded_list: &[u8]) -> Res<Vec<Self>> {
-        let mut configs = Vec::new();
-        Self::visit_list(encoded_list, |config| configs.push(config))?;
-        Ok(configs)
-    }
-
-    pub(crate) fn visit_list(mut encoded: &[u8], mut visit: impl FnMut(Self)) -> Res<()> {
+    /// Decode a list of key configurations, passing each to `f`.
+    /// Unsupported configurations are dropped silently.
+    pub fn decode_each(mut encoded: &[u8], mut f: impl FnMut(Self)) -> Res<()> {
         while !encoded.is_empty() {
             let len = usize::from(encoded.read_u16::<NetworkEndian>()?);
             let (config, rest) = encoded.split_at_checked(len).ok_or(Error::Truncated)?;
             encoded = rest;
             match Self::decode(config) {
-                Ok(config) => visit(config),
+                Ok(config) => f(config),
                 Err(Error::Unsupported) => {}
                 Err(e) => return Err(e),
             }
         }
         Ok(())
+    }
+
+    /// Decode a list of key configurations.
+    /// This only returns the valid and supported key configurations;
+    /// unsupported configurations are dropped silently.
+    pub fn decode_list(encoded_list: &[u8]) -> Res<Vec<Self>> {
+        let mut configs = Vec::new();
+        Self::decode_each(encoded_list, |config| configs.push(config))?;
+        Ok(configs)
     }
 
     /// Select creates a new configuration that contains the identified symmetric suite.
@@ -383,6 +385,16 @@ mod test {
         x25519.truncate(37);
         x25519[35..37].fill(0);
         assert!(matches!(KeyConfig::decode(&x25519), Err(Error::Format)));
+    }
+
+    /// A decoded configuration isn't much larger than its encoding, so nor is a decoded list.
+    #[test]
+    fn key_config_size() {
+        init();
+
+        let config = KeyConfig::new(KEY_ID, KEM, Vec::from(SYMMETRIC)).unwrap();
+        let encoded = config.encode().unwrap();
+        assert!(size_of::<KeyConfig>() <= 2 * encoded.len());
     }
 
     /// Truncate the KDF+AEAD list badly.
