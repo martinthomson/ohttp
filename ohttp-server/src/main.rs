@@ -5,13 +5,14 @@ use std::{
     io::{self, Cursor},
     net::SocketAddr,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{Arc, Mutex},
     task::Poll,
     time::Duration,
 };
 
 use bhttp::{Message, Mode, StatusCode};
-use futures_util::stream::{self, FuturesUnordered, Stream, StreamExt};
+use futures_util::stream::{self, Stream, StreamExt};
 use ohttp::{
     KeyConfig, Server as OhttpServer, SymmetricSuite,
     hpke::{Aead, Kdf, Kem},
@@ -22,7 +23,7 @@ use structopt::StructOpt;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpListener,
-    task::yield_now,
+    task::{JoinSet, yield_now},
     time::{Instant, timeout_at},
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
@@ -214,29 +215,39 @@ async fn tls_connections(
     ))
 }
 
-fn negotiate_tls<I: AsyncRead + AsyncWrite + Unpin>(
+fn negotiate_tls<I: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     connections: impl Stream<Item = io::Result<I>>,
     acceptor: TlsAcceptor,
     deadline: Duration,
 ) -> impl Stream<Item = io::Result<TlsStream<I>>> {
+    let inline: Option<Pin<Box<_>>> = None;
     let state = (
         Some(Box::pin(connections)),
         acceptor,
-        FuturesUnordered::new(),
+        inline,
+        JoinSet::new(),
         None,
     );
     stream::unfold(
         state,
-        move |(mut incoming, acceptor, mut pending, mut accept_error)| async move {
+        move |(mut incoming, acceptor, mut inline, mut pending, mut accept_error)| async move {
             let item = loop {
-                let accepting = incoming.is_some() && pending.len() < MAX_PENDING_HANDSHAKES;
-                tokio::select! {
+                let accepting = incoming.is_some()
+                    && pending.len() + usize::from(inline.is_some()) < MAX_PENDING_HANDSHAKES;
+                let result = tokio::select! {
                     biased;
-                    Some(result) = pending.next(), if !pending.is_empty() => {
+                    result = async { inline.as_mut().expect("handshake in progress").await }, if inline.is_some() => {
+                        inline = None;
+                        result
+                    }
+                    Some(result) = pending.join_next(), if !pending.is_empty() => {
                         match result {
-                            Ok(Some(Ok(stream))) => break Ok(stream),
-                            Ok(Some(Err(error))) => log::debug!("TLS handshake failed: {error}"),
-                            Ok(None) | Err(_) => log::debug!("TLS handshake timed out"),
+                            Ok(result) => result,
+                            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                            Err(error) => {
+                                log::debug!("TLS handshake cancelled: {error}");
+                                continue;
+                            }
                         }
                     }
                     connection = async { incoming.as_mut()?.next().await }, if accepting => {
@@ -253,7 +264,12 @@ fn negotiate_tls<I: AsyncRead + AsyncWrite + Unpin>(
                                         (Instant::now() < expires).then_some(result)
                                     })
                                 }));
-                                pending.push(handshake);
+                                // Avoid spawning a task for the handshake the accept loop can poll itself.
+                                if inline.is_none() {
+                                    inline = Some(Box::pin(handshake));
+                                } else {
+                                    pending.spawn(handshake);
+                                }
                             }
                             Some(Err(error)) if matches!(
                                 error.kind(),
@@ -269,11 +285,17 @@ fn negotiate_tls<I: AsyncRead + AsyncWrite + Unpin>(
                             }
                             None => incoming = None,
                         }
+                        continue;
                     }
                     else => break Err(accept_error.take()?),
+                };
+                match result {
+                    Ok(Some(Ok(stream))) => break Ok(stream),
+                    Ok(Some(Err(error))) => log::debug!("TLS handshake failed: {error}"),
+                    Ok(None) | Err(_) => log::debug!("TLS handshake timed out"),
                 }
             };
-            Some((item, (incoming, acceptor, pending, accept_error)))
+            Some((item, (incoming, acceptor, inline, pending, accept_error)))
         },
     )
 }
@@ -503,7 +525,7 @@ mod tests {
         assert!(client.is_ok());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn full_handshake_queue_drains_and_accepts_another() {
         use std::time::Duration;
 
@@ -544,32 +566,53 @@ mod tests {
         assert_eq!(accepted.len(), client_count);
     }
 
-    #[tokio::test]
-    async fn stalled_handshake_expires_while_listener_is_open() {
-        let (stalled, mut peer) = duplex(64);
+    #[tokio::test(start_paused = true)]
+    async fn worker_handshake_expires_without_polling_the_listener() {
+        use std::time::Duration;
+
+        use futures_util::{StreamExt, pin_mut, stream};
+        use tokio::{
+            io::{AsyncReadExt, duplex},
+            sync::oneshot,
+            time::{advance, timeout},
+        };
+
+        use super::{TLS_HANDSHAKE_TIMEOUT, negotiate_tls};
+
+        let (inline, mut inline_peer) = duplex(64);
+        let (worker, mut worker_peer) = duplex(64);
+        let (report_waiting, listener_waiting) = oneshot::channel();
         let (close_listener, closed) = oneshot::channel();
-        let connections =
-            stream::iter([Ok(stalled)]).chain(stream::once(closed).filter_map(|_| async { None }));
-        let incoming = negotiate_tls(connections, test_acceptor(), Duration::ZERO);
+        let sockets = stream::iter([Ok(inline), Ok(worker)]).chain(
+            stream::once(async {
+                report_waiting.send(()).unwrap();
+                closed.await.unwrap();
+            })
+            .filter_map(|()| async { None }),
+        );
+        let incoming = negotiate_tls(sockets, test_acceptor(), TLS_HANDSHAKE_TIMEOUT);
         pin_mut!(incoming);
-        let mut byte = [0];
+        let watchdog = Duration::from_secs(5);
         tokio::select! {
             biased;
-            _ = incoming.next() => panic!("listener ended before it was closed"),
-            result = timeout(TEST_TIMEOUT, peer.read(&mut byte)) => {
-                assert_eq!(result.unwrap().unwrap(), 0);
-            }
+            _ = incoming.next() => panic!("listener ended while handshakes were pending"),
+            seen = timeout(watchdog, listener_waiting) => seen.unwrap().unwrap(),
         }
-        close_listener.send(()).unwrap();
-        assert!(
-            timeout(TEST_TIMEOUT, incoming.next())
+
+        advance(TLS_HANDSHAKE_TIMEOUT).await;
+        assert_eq!(
+            timeout(watchdog, worker_peer.read(&mut [0]))
                 .await
                 .unwrap()
-                .is_none()
+                .unwrap(),
+            0
         );
+        close_listener.send(()).unwrap();
+        assert!(timeout(watchdog, incoming.next()).await.unwrap().is_none());
+        assert_eq!(inline_peer.read(&mut [0]).await.unwrap(), 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pending_handshakes_are_bounded_and_cancelled() {
         let (sockets, mut peers): (Vec<_>, Vec<_>) =
             (0..=MAX_PENDING_HANDSHAKES).map(|_| duplex(64)).unzip();
@@ -590,7 +633,8 @@ mod tests {
 
         for replaced in [false, true] {
             if replaced {
-                drop(peers.remove(0));
+                // Free a worker slot while the inline handshake remains stalled.
+                drop(peers.remove(1));
             }
             tokio::select! {
                 biased;
@@ -615,10 +659,15 @@ mod tests {
 
     #[tokio::test]
     async fn fatal_accept_error_waits_for_pending_handshake() {
+        use rustls::pki_types::ServerName;
+
+        let (acceptor, connector) = tls_test_endpoints();
         let (stalled, peer) = duplex(64);
+        let (worker, worker_peer) = duplex(16 * 1024);
         let (report_fatal, fatal_seen) = oneshot::channel();
         let connections = stream::iter([
             Ok(stalled),
+            Ok(worker),
             Err(io::ErrorKind::ConnectionAborted.into()),
             Err(io::ErrorKind::ConnectionRefused.into()),
             Err(io::ErrorKind::ConnectionReset.into()),
@@ -631,7 +680,7 @@ mod tests {
         .chain(stream::once(async {
             panic!("polled after the fatal accept error")
         }));
-        let incoming = negotiate_tls(connections, test_acceptor(), Duration::from_secs(60));
+        let incoming = negotiate_tls(connections, acceptor, Duration::from_secs(60));
         pin_mut!(incoming);
         let mut next = incoming.next();
         tokio::select! {
@@ -639,12 +688,52 @@ mod tests {
             _ = &mut next => panic!("listener ended while a handshake was pending"),
             seen = timeout(TEST_TIMEOUT, fatal_seen) => seen.unwrap().unwrap(),
         }
+        let connect = connector.connect(ServerName::try_from("localhost").unwrap(), worker_peer);
+        let (server, client) = timeout(TEST_TIMEOUT, async { tokio::join!(next, connect) })
+            .await
+            .unwrap();
+        assert!(server.unwrap().is_ok());
+        assert!(client.is_ok());
         drop(peer);
         assert!(matches!(
-            timeout(TEST_TIMEOUT, next).await,
+            timeout(TEST_TIMEOUT, incoming.next()).await,
             Ok(Some(Err(error))) if error.kind() == io::ErrorKind::PermissionDenied
         ));
         assert!(incoming.next().await.is_none());
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "test worker handshake panic")]
+    async fn worker_handshake_panic_reaches_accept_loop() {
+        use std::task::{Context, Poll};
+
+        use tokio::io::{AsyncRead, ReadBuf, join, sink};
+
+        use super::{Pin, TLS_HANDSHAKE_TIMEOUT};
+
+        struct PanicRead(bool);
+
+        impl AsyncRead for PanicRead {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                assert!(!self.0, "test worker handshake panic");
+                Poll::Pending
+            }
+        }
+
+        let sockets = [false, true].map(|panics| Ok(join(PanicRead(panics), sink())));
+        let incoming = negotiate_tls(
+            stream::iter(sockets),
+            test_acceptor(),
+            TLS_HANDSHAKE_TIMEOUT,
+        );
+        pin_mut!(incoming);
+        let _ = timeout(Duration::from_secs(5), incoming.next())
+            .await
+            .unwrap();
     }
 
     #[tokio::test(start_paused = true)]
