@@ -690,7 +690,7 @@ impl<S: AsyncRead> ServerRequest<S> {
             Ok(cfg) => cfg,
             Err(e) => return Some(ioerror(e)),
         };
-        let info = match build_info(INFO_REQUEST, this.key_config.key_id, config) {
+        let info = match build_info(INFO_REQUEST, this.key_config.key_id(), config) {
             Ok(info) => info,
             Err(e) => return Some(ioerror(e)),
         };
@@ -719,8 +719,8 @@ impl<S: AsyncRead> ServerRequest<S> {
 
         let hpke = match HpkeR::new(
             *config,
-            &this.key_config.pk,
-            this.key_config.sk.as_ref().unwrap(),
+            this.key_config.public_key(),
+            this.key_config.secret_key().unwrap(),
             this.enc,
             info,
         ) {
