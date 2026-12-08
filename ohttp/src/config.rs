@@ -59,9 +59,45 @@ pub struct KeyConfig {
 }
 
 impl KeyConfig {
+    /// The key identifier for this configuration.
+    #[must_use]
+    pub fn key_id(&self) -> KeyId {
+        self.key_id
+    }
+
+    /// The KEM used by this configuration.
+    #[must_use]
+    pub fn kem(&self) -> Kem {
+        self.kem
+    }
+
+    /// The symmetric suites (KDF and AEAD) supported by this configuration.
+    #[must_use]
+    pub fn symmetric(&self) -> &[SymmetricSuite] {
+        &self.symmetric
+    }
+
+    /// The public key for this configuration.
+    pub(crate) fn public_key(&self) -> &PublicKey {
+        &self.pk
+    }
+
+    /// The serialized form of the public key for this configuration.
+    /// This is the encoding defined for the KEM in use,
+    /// which is the same as the value that appears in the encoded configuration.
+    pub fn encoded_public_key(&self) -> Res<Vec<u8>> {
+        self.public_key().key_data()
+    }
+
+    /// The secret key for this configuration, if present.
+    /// Only configurations that are created with `new()` or `derive()` have a secret key.
+    pub(crate) fn secret_key(&self) -> Option<&PrivateKey> {
+        self.sk.as_ref()
+    }
+
     /// Returns `true` if this KEM is preferred to `other`.
     pub(crate) fn is_preferred(&self, other: &Self) -> bool {
-        self.kem.is_preferred(other.kem)
+        self.kem().is_preferred(other.kem())
     }
 
     /// Remove unsupported symmetric suites.
@@ -144,12 +180,11 @@ impl KeyConfig {
     }
 
     fn write(&self, buf: &mut Vec<u8>) -> Res<()> {
-        buf.write_u8(self.key_id)?;
-        buf.write_u16::<NetworkEndian>(u16::from(self.kem))?;
-        let pk_buf = self.pk.key_data()?;
-        buf.extend_from_slice(&pk_buf);
-        buf.write_u16::<NetworkEndian>((self.symmetric.len() * 4).try_into()?)?;
-        for s in &self.symmetric {
+        buf.write_u8(self.key_id())?;
+        buf.write_u16::<NetworkEndian>(u16::from(self.kem()))?;
+        buf.extend_from_slice(&self.encoded_public_key()?);
+        buf.write_u16::<NetworkEndian>((self.symmetric().len() * 4).try_into()?)?;
+        for s in self.symmetric() {
             buf.write_u16::<NetworkEndian>(u16::from(s.kdf()))?;
             buf.write_u16::<NetworkEndian>(u16::from(s.aead()))?;
         }
@@ -259,8 +294,8 @@ impl KeyConfig {
     /// # Errors
     /// If the given suite is not supported by this configuration.
     pub fn select(&self, sym: SymmetricSuite) -> Res<HpkeConfig> {
-        if self.symmetric.contains(&sym) {
-            let config = HpkeConfig::new(self.kem, sym.kdf(), sym.aead());
+        if self.symmetric().contains(&sym) {
+            let config = HpkeConfig::new(self.kem(), sym.kdf(), sym.aead());
             Ok(config)
         } else {
             Err(Error::Unsupported)
@@ -270,11 +305,11 @@ impl KeyConfig {
     #[allow(clippy::similar_names)] // for kem_id and key_id
     pub(crate) fn decode_hpke_config(&self, r: &mut Cursor<&[u8]>) -> Res<HpkeConfig> {
         let key_id = r.read_u8()?;
-        if key_id != self.key_id {
+        if key_id != self.key_id() {
             return Err(Error::KeyId);
         }
         let kem_id = Kem::try_from(r.read_u16::<NetworkEndian>()?)?;
-        if kem_id != self.kem {
+        if kem_id != self.kem() {
             return Err(Error::InvalidKem);
         }
         let kdf_id = Kdf::try_from(r.read_u16::<NetworkEndian>()?)?;
@@ -295,7 +330,7 @@ mod test {
     use std::iter::zip;
 
     use crate::{
-        Error, KeyConfig, KeyData, KeyId, SymmetricSuite,
+        Error, KeyConfig, KeyId, SymmetricSuite,
         hpke::{Aead, Kdf, Kem},
         init,
     };
@@ -320,14 +355,14 @@ mod test {
         let buf = KeyConfig::encode_list(&configs).unwrap();
         let decoded_list = KeyConfig::decode_list(&buf).unwrap();
         for (original, decoded) in zip(&configs, &decoded_list) {
-            assert_eq!(decoded.key_id, original.key_id);
-            assert_eq!(decoded.kem, original.kem);
+            assert_eq!(decoded.key_id(), original.key_id());
+            assert_eq!(decoded.kem(), original.kem());
             assert_eq!(
-                decoded.pk.key_data().unwrap(),
-                original.pk.key_data().unwrap()
+                decoded.encoded_public_key().unwrap(),
+                original.encoded_public_key().unwrap()
             );
-            assert!(decoded.sk.is_none());
-            assert!(original.sk.is_some());
+            assert!(decoded.secret_key().is_none());
+            assert!(original.secret_key().is_some());
         }
 
         // Check that truncation errors in `KeyConfig::decode` are caught.
@@ -469,7 +504,7 @@ mod test {
             let start = suites_start + offset;
             encoded[start..start + size_of::<u16>()].fill(0);
             assert_eq!(
-                KeyConfig::decode(&encoded).unwrap().symmetric,
+                KeyConfig::decode(&encoded).unwrap().symmetric(),
                 &SYMMETRIC[1..]
             );
         }

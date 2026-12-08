@@ -94,11 +94,11 @@ impl ClientRequest {
     /// Construct a `ClientRequest` from a specific `KeyConfig` instance.
     pub fn from_config(config: &mut KeyConfig) -> Res<Self> {
         // TODO(mt) choose the best config, not just the first.
-        let selected = config.select(config.symmetric[0])?;
+        let selected = config.select(config.symmetric()[0])?;
         Ok(Self {
-            key_id: config.key_id,
+            key_id: config.key_id(),
             config: selected,
-            pk: config.pk.clone(),
+            pk: config.public_key().clone(),
         })
     }
 
@@ -126,8 +126,8 @@ impl ClientRequest {
 
     fn from_decoded_config(config: KeyConfig) -> Res<Self> {
         Ok(Self {
-            key_id: config.key_id,
-            config: config.select(config.symmetric[0])?,
+            key_id: config.key_id(),
+            config: config.select(config.symmetric()[0])?,
             pk: config.pk,
         })
     }
@@ -180,7 +180,7 @@ impl Server {
     /// # Panics
     /// If the configuration doesn't include a private key.
     pub fn new(config: KeyConfig) -> Res<Self> {
-        assert!(config.sk.is_some());
+        assert!(config.secret_key().is_some());
         Ok(Self { config })
     }
 
@@ -209,8 +209,8 @@ impl Server {
         trace!("HPKE info: {}", Hex(&info));
         let mut hpke = HpkeR::new(
             config,
-            &self.config.pk,
-            self.config.sk.as_ref().unwrap(),
+            self.config.public_key(),
+            self.config.secret_key().unwrap(),
             enc,
             &info,
         )?;
@@ -735,9 +735,9 @@ mod test {
         let config = KeyConfig::decode(EXPECTED_CONFIG).unwrap();
 
         let new_config = KeyConfig::derive(KEY_ID, KEM, Vec::from(SYMMETRIC), IKM).unwrap();
-        assert_eq!(config.key_id, new_config.key_id);
-        assert_eq!(config.kem, new_config.kem);
-        assert_eq!(config.symmetric, new_config.symmetric);
+        assert_eq!(config.key_id(), new_config.key_id());
+        assert_eq!(config.kem(), new_config.kem());
+        assert_eq!(config.symmetric(), new_config.symmetric());
 
         let server = Server::new(new_config).unwrap();
         let encoded_config = server.config().encode().unwrap();
@@ -808,7 +808,7 @@ mod test {
         second.key_id += 1;
         for entries in [[&first, &second], [&second, &first]] {
             let encoded = KeyConfig::encode_list(&entries).unwrap();
-            assert_eq!(selected_config(&encoded), (entries[0].key_id, KEM));
+            assert_eq!(selected_config(&encoded), (entries[0].key_id(), KEM));
         }
     }
 
@@ -837,7 +837,10 @@ mod test {
         for (preferred, other) in configs.iter().zip(configs.iter().skip(1)) {
             for entries in [[preferred, other], [other, preferred]] {
                 let encoded = KeyConfig::encode_list(&entries).unwrap();
-                assert_eq!(selected_config(&encoded), (preferred.key_id, preferred.kem));
+                assert_eq!(
+                    selected_config(&encoded),
+                    (preferred.key_id(), preferred.kem())
+                );
             }
         }
     }
