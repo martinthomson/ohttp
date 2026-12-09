@@ -4,7 +4,7 @@ use std::{
     io::Cursor,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use bhttp::{Message, Mode, StatusCode};
@@ -22,7 +22,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use warp::Filter;
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
-type GatewayKeys = Mutex<Vec<OhttpServer>>;
+type GatewayKeys = Vec<OhttpServer>;
 
 fn load_tls_config(cert_path: &Path, key_path: &Path) -> Res<ServerConfig> {
     let certs = CertificateDer::pem_file_iter(cert_path)?.collect::<Result<Vec<_>, _>>()?;
@@ -109,7 +109,6 @@ impl Args {
 
 fn generate_reply(servers: &GatewayKeys, enc_request: &[u8], mode: Mode) -> Res<Vec<u8>> {
     let id = usize::from(*enc_request.first().ok_or(ohttp::Error::Truncated)?);
-    let servers = servers.lock().unwrap();
     let (request, server_response) = servers
         .get(id)
         .ok_or(ohttp::Error::KeyId)?
@@ -181,7 +180,6 @@ fn gateway_filter(
     ohttp: Vec<OhttpServer>,
     mode: Mode,
 ) -> impl Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
-    let ohttp = Mutex::new(ohttp);
     warp::post()
         .and(warp::path::end())
         .and(warp::body::bytes())

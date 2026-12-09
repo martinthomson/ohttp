@@ -113,6 +113,8 @@ impl KeyData for PrivateKey {
     }
 }
 unsafe impl Send for PrivateKey {}
+// NSS guarantees that concurrent use of keys is safe.
+unsafe impl Sync for PrivateKey {}
 
 impl Clone for PrivateKey {
     fn clone(&self) -> Self {
@@ -151,6 +153,8 @@ impl KeyData for PublicKey {
 }
 
 unsafe impl Send for PublicKey {}
+// NSS guarantees that concurrent use of keys is safe.
+unsafe impl Sync for PublicKey {}
 
 impl Clone for PublicKey {
     fn clone(&self) -> Self {
