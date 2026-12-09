@@ -52,6 +52,24 @@ pub fn is_valid_name(n: &[u8], allow_pseudo: bool) -> bool {
     !token.is_empty() && token.iter().all(|&x| is_tchar(x))
 }
 
+/// Request control data checks from <https://www.rfc-editor.org/info/rfc9292/#section-3.4>,
+/// which takes the values that are allowed for the HTTP/2 pseudo-fields of the
+/// same name; see <https://www.rfc-editor.org/info/rfc9113/#section-8.3.1>.
+/// An absent authority or path is encoded as a zero-length value.
+pub fn is_valid_control(method: &[u8], scheme: &[u8], authority: &[u8], path: &[u8]) -> bool {
+    // method = token (Section 9.1 of RFC 9110)
+    !method.is_empty()
+        && method.iter().all(|&x| is_tchar(x))
+        // scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) (Section 3.1 of RFC 3986)
+        && scheme.first().is_some_and(u8::is_ascii_alphabetic)
+        && scheme
+            .iter()
+            .all(|&x| x.is_ascii_alphanumeric() || b"+-.".contains(&x))
+        // An authority or a path holds visible ASCII only.
+        && authority.iter().all(u8::is_ascii_graphic)
+        && path.iter().all(u8::is_ascii_graphic)
+}
+
 /// Field value checks from <https://www.rfc-editor.org/info/rfc9113/#section-8.2.1>
 pub fn is_valid_value(v: &[u8]) -> bool {
     v.first().is_none_or(|x| !is_ows(*x))

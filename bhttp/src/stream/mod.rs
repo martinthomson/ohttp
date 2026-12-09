@@ -14,7 +14,7 @@ use futures::{AsyncRead, Stream, TryStreamExt, stream::try_unfold};
 use crate::{
     COOKIE, ControlData, Error, Field, FieldSection, Header, InformationalResponse, Message, Mode,
     err::Res,
-    parse::{COLON, is_valid_name, is_valid_value},
+    parse::{COLON, is_valid_control, is_valid_name, is_valid_value},
     stream::{int::read_varint, replay::Replay, vec::read_limited_vec},
 };
 mod int;
@@ -54,6 +54,9 @@ impl AsyncReadControlData for ControlData {
             let path = read_limited_vec(&mut src, MAX_PATH_SIZE)
                 .await?
                 .ok_or(Error::Truncated)?;
+            if !is_valid_control(&method, &scheme, &authority, &path) {
+                return Err(Error::InvalidField);
+            }
             Self::Request {
                 method,
                 scheme,
@@ -600,6 +603,25 @@ mod test {
             let err = pin!(msg.header()).sync_resolve().unwrap_err();
             assert!(matches!(err, Error::InvalidField));
         }
+    }
+
+    /// Request control data that doesn't hold the values that the HTTP/2
+    /// pseudo-fields of the same name allow is invalid.
+    #[test]
+    fn invalid_control_data() {
+        let m = Message::request(
+            b"GET /x HTTP/1.1\r\nhost: evil.example\r\n\r\nGET".to_vec(),
+            b"https".to_vec(),
+            b"example.com".to_vec(),
+            b"/".to_vec(),
+        );
+        let mut buf = Vec::new();
+        m.write_bhttp(Mode::KnownLength, &mut buf).unwrap();
+
+        let mut src = &buf[..];
+        let mut msg = Message::async_read(&mut src);
+        let err = pin!(msg.header()).sync_resolve().unwrap_err();
+        assert!(matches!(err, Error::InvalidField));
     }
 
     /// Trailers can't include even valid pseudo-headers.

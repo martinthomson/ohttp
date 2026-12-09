@@ -691,6 +691,62 @@ fn invalid_fields() {
     }
 }
 
+/// Section 3.4 of RFC 9292 gives request control data the same values as the
+/// HTTP/2 pseudo-fields of the same name.  Anything else can change the framing
+/// or the target of an HTTP/1.1 request that is written from the message.
+#[test]
+fn invalid_control_data() {
+    /// Method, scheme, authority, and path.
+    type Control = (&'static [u8], &'static [u8], &'static [u8], &'static [u8]);
+
+    const INVALID: &[Control] = &[
+        // A method that splits the request line in two.
+        (
+            b"GET /x HTTP/1.1\r\nhost: evil.example\r\n\r\nGET",
+            b"https",
+            b"example.com",
+            b"/",
+        ),
+        (b"", b"https", b"example.com", b"/"),
+        (b"GE(T", b"https", b"example.com", b"/"),
+        (b"GET", b"", b"example.com", b"/"),
+        (b"GET", b"https\r\nx-injected: yes", b"example.com", b"/"),
+        (b"GET", b"http://evil.example/", b"example.com", b"/"),
+        (b"GET", b"https", b"example.com\r\nx-injected: yes", b"/"),
+        (b"GET", b"https", b"exa mple.com", b"/"),
+        (b"GET", b"https", b"example.com", b"/a\r\nx-injected: yes"),
+        (b"GET", b"https", b"example.com", b"/a b"),
+    ];
+    const VALID: &[Control] = &[
+        (b"GET", b"https", b"", b"/"),
+        (b"GET", b"https", b"example.com", b""),
+        (b"OPTIONS", b"https", b"user@example.com", b"*"),
+    ];
+
+    fn read(control: Control, mode: Mode) -> Result<Message, Error> {
+        let (method, scheme, authority, path) = control;
+        let m = Message::request(
+            method.to_vec(),
+            scheme.to_vec(),
+            authority.to_vec(),
+            path.to_vec(),
+        );
+        let mut buf = Vec::new();
+        m.write_bhttp(mode, &mut buf).unwrap();
+        Message::read_bhttp(&mut Cursor::new(&buf[..]))
+    }
+
+    for mode in [Mode::KnownLength, Mode::IndeterminateLength] {
+        for &control in INVALID {
+            let e = read(control, mode).unwrap_err();
+            assert!(matches!(e, Error::InvalidField), "{control:?}");
+        }
+        for &control in VALID {
+            assert!(read(control, mode).is_ok(), "{control:?}");
+        }
+    }
+}
+
 // A pseudo-field following a regular field is not allowed.
 #[test]
 fn invalid_pseudo_field() {
