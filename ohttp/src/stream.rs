@@ -17,7 +17,7 @@ use crate::{
     crypto::{Decrypt, Encrypt},
     entropy,
     err::{Res, duplicate_io},
-    export_secret, make_aead, random,
+    export_secret, fill_random, make_aead,
 };
 
 /// The info string for a chunked request.
@@ -650,7 +650,8 @@ impl<S> ServerRequest<S> {
             return Err(Error::NotReady);
         };
 
-        let response_nonce = random(entropy(hpke.config()));
+        let mut response_nonce = vec![0; entropy(hpke.config())];
+        fill_random(&mut response_nonce);
         let aead = make_aead(
             Mode::Encrypt,
             hpke.config(),
