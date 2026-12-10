@@ -65,9 +65,12 @@ pub fn is_valid_control(method: &[u8], scheme: &[u8], authority: &[u8], path: &[
         && scheme
             .iter()
             .all(|&x| x.is_ascii_alphanumeric() || b"+-.".contains(&x))
-        // An authority or a path holds visible ASCII only.
-        && authority.iter().all(u8::is_ascii_graphic)
-        && path.iter().all(u8::is_ascii_graphic)
+        // An authority holds visible ASCII only and carries no userinfo.
+        && authority.iter().all(|&x| x.is_ascii_graphic() && x != b'@')
+        // A path holds visible ASCII only and carries no fragment.
+        && path.iter().all(|&x| x.is_ascii_graphic() && x != b'#')
+        // An absent path, the asterisk-form of an OPTIONS request, or a rooted path.
+        && matches!(path, b"" | b"*" | [b'/', ..])
 }
 
 /// Field value checks from <https://www.rfc-editor.org/info/rfc9113/#section-8.2.1>

@@ -868,6 +868,16 @@ mod test {
             buf
         }
 
+        /// A value of `n` bytes that is valid for control data item `i`.
+        fn fill(i: usize, n: usize) -> Vec<u8> {
+            let mut v = vec![b'a'; n];
+            if i == 3 {
+                // A path has to be rooted.
+                v[0] = b'/';
+            }
+            v
+        }
+
         let limits = [
             MAX_METHOD_SIZE,
             MAX_SCHEME_SIZE,
@@ -877,7 +887,7 @@ mod test {
         for (i, &limit) in limits.iter().enumerate() {
             let mut control: [&[u8]; 4] = [b"GET", b"https", b"example.com", b"/"];
 
-            let long = vec![b'a'; limit];
+            let long = fill(i, limit);
             control[i] = &long;
             let buf = request(control);
             let mut msg = Message::async_read(&buf[..]);
@@ -887,7 +897,7 @@ mod test {
                 &(control[0], control[1], control[2], control[3])
             );
 
-            let too_long = vec![b'a'; limit + 1];
+            let too_long = fill(i, limit + 1);
             control[i] = &too_long;
             let buf = request(control);
             let mut msg = Message::async_read(&buf[..]);

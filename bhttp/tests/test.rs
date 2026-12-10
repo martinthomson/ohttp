@@ -716,11 +716,18 @@ fn invalid_control_data() {
         (b"GET", b"https", b"exa mple.com", b"/"),
         (b"GET", b"https", b"example.com", b"/a\r\nx-injected: yes"),
         (b"GET", b"https", b"example.com", b"/a b"),
+        // Userinfo in the authority moves the target host.
+        (b"GET", b"https", b"example.com@evil.example", b"/"),
+        // A fragment is not part of the request target.
+        (b"GET", b"https", b"example.com", b"/a#b"),
+        // A path that is neither absent, asterisk-form, nor rooted.
+        (b"GET", b"https", b"example.com", b"a"),
+        (b"GET", b"https", b"example.com", b"https://evil.example/"),
     ];
     const VALID: &[Control] = &[
         (b"GET", b"https", b"", b"/"),
         (b"GET", b"https", b"example.com", b""),
-        (b"OPTIONS", b"https", b"user@example.com", b"*"),
+        (b"OPTIONS", b"https", b"example.com", b"*"),
     ];
 
     fn read(control: Control, mode: Mode) -> Result<Message, Error> {
