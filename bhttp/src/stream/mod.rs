@@ -90,7 +90,8 @@ impl AsyncReadFieldSection for FieldSection {
         let fields = if mode == Mode::KnownLength {
             // Known-length fields can just be read into a buffer.
             if let Some(buf) = read_limited_vec(&mut src, limit).await? {
-                let fields = Self::read_bhttp_fields(mode, &mut Cursor::new(&buf[..]))?;
+                let fields =
+                    Self::read_bhttp_fields(mode, &mut Cursor::new(&buf[..]), allow_pseudo)?;
                 // The buffer is within the limit, but that does not count the overhead.
                 let mut remaining = limit;
                 for f in &fields {
@@ -602,22 +603,31 @@ mod test {
         }
     }
 
-    /// Trailers can't include even valid pseudo-headers.
+    /// Trailers can't include even valid pseudo-headers, in either encoding.
     #[test]
     fn pseudo_header_trailer() {
-        const PSEUDO_TRAILER: &[u8] = &[
-            0x03, 0x40, 0xc8, 0x01, 0x6e, 0x01, 0x76, 0x00, 0x00, 0x02, 0x3a, 0x61, 0x01, 0x78,
-            0x00,
+        const PSEUDO_TRAILER: &[&[u8]] = &[
+            // Known length.
+            &[
+                0x01, 0x40, 0xc8, 0x04, 0x01, 0x6e, 0x01, 0x76, 0x00, 0x05, 0x02, 0x3a, 0x61, 0x01,
+                0x78,
+            ],
+            // Indeterminate length.
+            &[
+                0x03, 0x40, 0xc8, 0x01, 0x6e, 0x01, 0x76, 0x00, 0x00, 0x02, 0x3a, 0x61, 0x01, 0x78,
+                0x00,
+            ],
         ];
 
-        let mut buf = PSEUDO_TRAILER;
-        let mut msg = Message::async_read(&mut buf);
-        let hdr = pin!(msg.header()).sync_resolve().unwrap();
-        assert_eq!(hdr.control().status(), Some(StatusCode::OK));
-        let body = pin!(msg.body().unwrap()).sync_read_to_end();
-        assert_eq!(body, [] as [u8; 0]);
-        let err = pin!(msg.trailer()).sync_resolve().unwrap_err();
-        assert!(matches!(err, Error::InvalidField));
+        for mut buf in PSEUDO_TRAILER.iter().copied() {
+            let mut msg = Message::async_read(&mut buf);
+            let hdr = pin!(msg.header()).sync_resolve().unwrap();
+            assert_eq!(hdr.control().status(), Some(StatusCode::OK));
+            let body = pin!(msg.body().unwrap()).sync_read_to_end();
+            assert_eq!(body, [] as [u8; 0]);
+            let err = pin!(msg.trailer()).sync_resolve().unwrap_err();
+            assert!(matches!(err, Error::InvalidField));
+        }
     }
 
     /// The stream of informational responses ends after an error,

@@ -401,13 +401,12 @@ impl FieldSection {
         }
     }
 
-    fn read_bhttp_fields<T, R>(mode: Mode, r: &mut T) -> Res<Vec<Field>>
+    fn read_bhttp_fields<T, R>(mode: Mode, r: &mut T, mut allow_pseudo: bool) -> Res<Vec<Field>>
     where
         T: BorrowMut<R> + ?Sized,
         R: ReadSeek + ?Sized,
     {
         let r = r.borrow_mut();
-        let mut allow_pseudo = true;
         let mut fields = Vec::new();
         let mut cookie_index: Option<usize> = None;
         loop {
@@ -452,12 +451,12 @@ impl FieldSection {
         let fields = if mode == Mode::KnownLength {
             if let Some(buf) = read_vec(r)? {
                 let mut c = io::Cursor::new(&buf[..]);
-                Self::read_bhttp_fields(mode, &mut c)?
+                Self::read_bhttp_fields(mode, &mut c, true)?
             } else {
                 Vec::new()
             }
         } else {
-            Self::read_bhttp_fields(mode, r)?
+            Self::read_bhttp_fields(mode, r, true)?
         };
         Ok(Self(fields))
     }
