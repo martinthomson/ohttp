@@ -319,6 +319,23 @@ impl FieldSection {
         Ok(host)
     }
 
+    /// Get the content length from the Content-Length field, if present.
+    ///
+    /// # Errors
+    /// `Error::InvalidField` if there is more than one Content-Length field
+    /// or if the value is not `1*DIGIT` (RFC 9112, Section 6.3).
+    #[cfg(feature = "http")]
+    fn content_length(&self) -> Res<Option<usize>> {
+        let mut lengths = self.get_all(CONTENT_LENGTH);
+        let Some(len) = lengths.next() else {
+            return Ok(None);
+        };
+        if lengths.next().is_some() || len.is_empty() || !len.iter().all(u8::is_ascii_digit) {
+            return Err(Error::InvalidField);
+        }
+        Ok(Some(std::str::from_utf8(len)?.parse::<usize>()?))
+    }
+
     #[must_use]
     pub fn is_chunked(&self) -> bool {
         // Look at the last symbol in Transfer-Encoding.
@@ -1099,10 +1116,8 @@ impl Message {
             (content, trailer)
         } else {
             let mut content = Vec::new();
-            if let Some(cl) = hfields.get(CONTENT_LENGTH) {
-                let cl_str = String::from_utf8(Vec::from(cl))?;
-                let cl_int = cl_str.parse::<usize>()?;
-                content = read_bytes(r, cl_int)?;
+            if let Some(cl) = hfields.content_length()? {
+                content = read_bytes(r, cl)?;
             } else {
                 // Note that for a request, the spec states that the content is
                 // empty, but this just reads all input like for a response.
