@@ -14,7 +14,7 @@ use futures::{AsyncRead, Stream, TryStreamExt, stream::try_unfold};
 use crate::{
     COOKIE, ControlData, Error, Field, FieldSection, Header, InformationalResponse, Message, Mode,
     err::Res,
-    parse::{COLON, is_valid_name, is_valid_value},
+    parse::{COLON, is_valid_control, is_valid_name, is_valid_value},
     stream::{int::read_varint, replay::Replay, vec::read_limited_vec},
 };
 mod int;
@@ -54,6 +54,9 @@ impl AsyncReadControlData for ControlData {
             let path = read_limited_vec(&mut src, MAX_PATH_SIZE)
                 .await?
                 .ok_or(Error::Truncated)?;
+            if !is_valid_control(&method, &scheme, &authority, &path) {
+                return Err(Error::InvalidField);
+            }
             Self::Request {
                 method,
                 scheme,
@@ -602,6 +605,25 @@ mod test {
         }
     }
 
+    /// Request control data that doesn't hold the values that the HTTP/2
+    /// pseudo-fields of the same name allow is invalid.
+    #[test]
+    fn invalid_control_data() {
+        let m = Message::request(
+            b"GET /x HTTP/1.1\r\nhost: evil.example\r\n\r\nGET".to_vec(),
+            b"https".to_vec(),
+            b"example.com".to_vec(),
+            b"/".to_vec(),
+        );
+        let mut buf = Vec::new();
+        m.write_bhttp(Mode::KnownLength, &mut buf).unwrap();
+
+        let mut src = &buf[..];
+        let mut msg = Message::async_read(&mut src);
+        let err = pin!(msg.header()).sync_resolve().unwrap_err();
+        assert!(matches!(err, Error::InvalidField));
+    }
+
     /// Trailers can't include even valid pseudo-headers.
     #[test]
     fn pseudo_header_trailer() {
@@ -846,6 +868,16 @@ mod test {
             buf
         }
 
+        /// A value of `n` bytes that is valid for control data item `i`.
+        fn fill(i: usize, n: usize) -> Vec<u8> {
+            let mut v = vec![b'a'; n];
+            if i == 3 {
+                // A path has to be rooted.
+                v[0] = b'/';
+            }
+            v
+        }
+
         let limits = [
             MAX_METHOD_SIZE,
             MAX_SCHEME_SIZE,
@@ -855,7 +887,7 @@ mod test {
         for (i, &limit) in limits.iter().enumerate() {
             let mut control: [&[u8]; 4] = [b"GET", b"https", b"example.com", b"/"];
 
-            let long = vec![b'a'; limit];
+            let long = fill(i, limit);
             control[i] = &long;
             let buf = request(control);
             let mut msg = Message::async_read(&buf[..]);
@@ -865,7 +897,7 @@ mod test {
                 &(control[0], control[1], control[2], control[3])
             );
 
-            let too_long = vec![b'a'; limit + 1];
+            let too_long = fill(i, limit + 1);
             control[i] = &too_long;
             let buf = request(control);
             let mut msg = Message::async_read(&buf[..]);

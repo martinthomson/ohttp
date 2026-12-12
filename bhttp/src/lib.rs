@@ -25,7 +25,7 @@ use parse::{COLON, COMMA, index_of, trim_ows};
 use parse::{CR, SEMICOLON, SLASH, SP, downcase, is_ows, read_bytes, read_line, split_at};
 use rw::{read_varint, read_vec, write_len, write_varint, write_vec};
 
-use crate::parse::{is_valid_name, is_valid_value};
+use crate::parse::{is_valid_control, is_valid_name, is_valid_value};
 
 #[cfg(feature = "http")]
 const CONTENT_LENGTH: &[u8] = b"content-length";
@@ -689,6 +689,9 @@ impl ControlData {
             let scheme = read_vec(r)?.ok_or(Error::Truncated)?;
             let authority = read_vec(r)?.ok_or(Error::Truncated)?;
             let path = read_vec(r)?.ok_or(Error::Truncated)?;
+            if !is_valid_control(&method, &scheme, &authority, &path) {
+                return Err(Error::InvalidField);
+            }
             Self::Request {
                 method,
                 scheme,

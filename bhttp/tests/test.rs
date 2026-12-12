@@ -691,6 +691,79 @@ fn invalid_fields() {
     }
 }
 
+/// Section 3.4 of RFC 9292 gives request control data the same values as the
+/// HTTP/2 pseudo-fields of the same name.  Anything else can change the framing
+/// or the target of an HTTP/1.1 request that is written from the message.
+#[test]
+fn invalid_control_data() {
+    /// Method, scheme, authority, and path.
+    type Control = (&'static [u8], &'static [u8], &'static [u8], &'static [u8]);
+
+    const INVALID: &[Control] = &[
+        // A method that splits the request line in two.
+        (
+            b"GET /x HTTP/1.1\r\nhost: evil.example\r\n\r\nGET",
+            b"https",
+            b"example.com",
+            b"/",
+        ),
+        (b"", b"https", b"example.com", b"/"),
+        (b"GE(T", b"https", b"example.com", b"/"),
+        (b"GET", b"", b"example.com", b"/"),
+        (b"GET", b"https\r\nx-injected: yes", b"example.com", b"/"),
+        (b"GET", b"http://evil.example/", b"example.com", b"/"),
+        (b"GET", b"https", b"example.com\r\nx-injected: yes", b"/"),
+        (b"GET", b"https", b"exa mple.com", b"/"),
+        (b"GET", b"https", b"example.com", b"/a\r\nx-injected: yes"),
+        (b"GET", b"https", b"example.com", b"/a b"),
+        // Userinfo in the authority moves the target host.
+        (b"GET", b"https", b"example.com@evil.example", b"/"),
+        // A fragment is not part of the request target.
+        (b"GET", b"https", b"example.com", b"/a#b"),
+        // A path that is neither absent, asterisk-form, nor rooted.
+        (b"GET", b"https", b"example.com", b"a"),
+        (b"GET", b"https", b"example.com", b"https://evil.example/"),
+    ];
+    const VALID: &[Control] = &[
+        (b"GET", b"https", b"", b"/"),
+        (b"GET", b"https", b"example.com", b""),
+        (b"OPTIONS", b"https", b"example.com", b"*"),
+        // A method is a token and a scheme is case-insensitive, so neither is
+        // tied to one case.
+        (b"get", b"HTTPS", b"example.com", b"/"),
+        (b"pAtCh", b"hTtP", b"example.com", b"/"),
+        // A literal address in the authority, with and without a port.
+        (b"GET", b"https", b"192.0.2.1", b"/"),
+        (b"GET", b"https", b"192.0.2.1:8443", b"/"),
+        (b"GET", b"https", b"[2001:db8::1]", b"/"),
+        (b"GET", b"https", b"[2001:db8::1]:8443", b"/"),
+        (b"GET", b"https", b"example.com:8443", b"/"),
+    ];
+
+    fn read(control: Control, mode: Mode) -> Result<Message, Error> {
+        let (method, scheme, authority, path) = control;
+        let m = Message::request(
+            method.to_vec(),
+            scheme.to_vec(),
+            authority.to_vec(),
+            path.to_vec(),
+        );
+        let mut buf = Vec::new();
+        m.write_bhttp(mode, &mut buf).unwrap();
+        Message::read_bhttp(&mut Cursor::new(&buf[..]))
+    }
+
+    for mode in [Mode::KnownLength, Mode::IndeterminateLength] {
+        for &control in INVALID {
+            let e = read(control, mode).unwrap_err();
+            assert!(matches!(e, Error::InvalidField), "{control:?}");
+        }
+        for &control in VALID {
+            assert!(read(control, mode).is_ok(), "{control:?}");
+        }
+    }
+}
+
 // A pseudo-field following a regular field is not allowed.
 #[test]
 fn invalid_pseudo_field() {
