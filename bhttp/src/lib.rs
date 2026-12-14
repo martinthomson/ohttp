@@ -387,17 +387,20 @@ impl FieldSection {
             let mut e = fields.pop().ok_or(Error::ObsFold)?;
             e.obs_fold(&line);
             e
-        } else if let Some((n, v)) = split_at(COLON, line) {
-            let mut name = Vec::from(trim_ows(&n));
+        } else if let Some((mut name, v)) = split_at(COLON, line) {
             if name.is_empty() {
                 return Err(Error::EmptyFieldName);
             }
+            // The name is not trimmed: whitespace before the colon makes the
+            // field line invalid; see RFC 9112, Section 5.1.
             downcase(&mut name);
-            let value = Vec::from(trim_ows(&v));
-            Field::new(name, value)
+            Field::new(name, Vec::from(trim_ows(&v)))
         } else {
             return Err(Error::Missing(COLON));
         };
+        if !is_valid_name(f.name(), false) || !is_valid_value(f.value()) {
+            return Err(Error::InvalidField);
+        }
         fields.push(f);
         Ok(())
     }
