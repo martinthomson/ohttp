@@ -731,6 +731,21 @@ fn informational_final_status() {
     _ = Message::response(StatusCode::try_from(103_u16).unwrap());
 }
 
+/// An HTTP/1.1 message with an invalid Content-Length field is rejected,
+/// including one with more than one field, even if the values match.
+#[test]
+fn invalid_content_length() {
+    for msg in [
+        &b"POST /x HTTP/1.1\r\nhost: a.example\r\ncontent-length: +5\r\n\r\nhello"[..],
+        b"POST /x HTTP/1.1\r\nhost: a.example\r\ncontent-length: 0\r\ncontent-length: 5\r\n\r\nhello",
+        b"POST /x HTTP/1.1\r\nhost: a.example\r\ncontent-length: 5\r\ncontent-length: 5\r\n\r\nhello",
+        b"POST /x HTTP/1.1\r\nhost: a.example\r\nContent-Length: 5\r\ncontent-length: 0\r\n\r\nhello",
+    ] {
+        let err = Message::read_http(&mut Cursor::new(msg)).unwrap_err();
+        assert!(matches!(err, Error::InvalidField), "{err:?}");
+    }
+}
+
 /// If Content-Length overruns the input, stop before over-allocating.
 #[test]
 fn oversized_content_length() {
