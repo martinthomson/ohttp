@@ -338,14 +338,14 @@ impl FieldSection {
 
     #[must_use]
     pub fn is_chunked(&self) -> bool {
-        // Look at the last symbol in Transfer-Encoding.
+        // Look at the last symbol in the last Transfer-Encoding field.
         // This is very primitive decoding; structured field this is not.
-        if let Some(te) = self.get(TRANSFER_ENCODING) {
+        if let Some(te) = self.get_all(TRANSFER_ENCODING).last() {
             let mut slc = te;
             while let Some(i) = index_of(COMMA, slc) {
                 slc = trim_ows(&slc[i + 1..]);
             }
-            slc == CHUNKED
+            slc.eq_ignore_ascii_case(CHUNKED)
         } else {
             false
         }
