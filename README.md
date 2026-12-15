@@ -43,6 +43,40 @@ The `ohttp` crate has the following features:
   of [chunked Oblivious HTTP messages](https://datatracker.ietf.org/doc/html/draft-ietf-ohai-chunked-ohttp).
   This is disabled by default until it stabilizes.
 
+### Cryptographic suites
+
+The `rust-hpke` backend supports HKDF-SHA256 and HKDF-SHA384 with each
+supported KEM (X25519, P-256, P-384, P-521, and X-Wing) and AEAD
+(AES-128-GCM, AES-256-GCM, and ChaCha20-Poly1305). HKDF-SHA512 is not
+currently supported by this backend.
+
+For example, configure X-Wing with HKDF-SHA384 and AES-256-GCM through
+the library API:
+
+```rust
+use ohttp::{
+    KeyConfig, Server, SymmetricSuite,
+    hpke::{Aead, Kdf, Kem},
+};
+
+let config = KeyConfig::new(
+    1, // Key identifier.
+    Kem::XWing,
+    vec![SymmetricSuite::new(Kdf::HkdfSha384, Aead::Aes256Gcm)],
+)?;
+let server = Server::new(config)?;
+```
+
+This example requires the `rust-hpke` and `server` features, which are enabled
+by default. NSS capabilities are backend-dependent; X-Wing is not supported
+by the NSS backend.
+
+The selected KDF controls the HPKE key schedule and OHTTP response key
+derivation; it does not change the KEM's internal algorithms. Existing defaults
+and suite ordering are unchanged. Clients now accept advertised SHA-384 suites
+when using `rust-hpke`. The sample `ohttp-server` executable's advertised suites
+are unchanged.
+
 
 ## Utilities
 

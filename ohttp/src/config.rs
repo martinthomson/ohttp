@@ -461,6 +461,66 @@ mod test {
         assert!(matches!(res, Err(Error::Unsupported)));
     }
 
+    #[cfg(feature = "rust-hpke")]
+    #[test]
+    fn sha384_configurations() {
+        init();
+        let suites = vec![
+            SymmetricSuite::new(Kdf::HkdfSha384, Aead::Aes256Gcm),
+            SymmetricSuite::new(Kdf::HkdfSha256, Aead::Aes128Gcm),
+            SymmetricSuite::new(Kdf::HkdfSha384, Aead::ChaCha20Poly1305),
+            SymmetricSuite::new(Kdf::HkdfSha384, Aead::Aes128Gcm),
+        ];
+        let unsupported = SymmetricSuite::new(Kdf::HkdfSha512, Aead::Aes256Gcm);
+        for kem in [
+            Kem::X25519Sha256,
+            Kem::P256Sha256,
+            Kem::P384Sha384,
+            Kem::P521Sha512,
+            Kem::XWing,
+        ] {
+            let mut advertised = vec![unsupported];
+            advertised.extend_from_slice(&suites);
+            for config in [
+                KeyConfig::new(KEY_ID, kem, advertised.clone()).unwrap(),
+                KeyConfig::derive(KEY_ID, kem, advertised, &[42; 32]).unwrap(),
+            ] {
+                assert_eq!(config.symmetric(), suites);
+                let mut encoded = config.encode().unwrap();
+                let decoded = KeyConfig::decode(&encoded).unwrap();
+                assert_eq!(decoded.kem(), kem);
+                assert_eq!(decoded.symmetric(), suites);
+                assert_eq!(
+                    decoded.encoded_public_key().unwrap(),
+                    config.encoded_public_key().unwrap()
+                );
+                assert!(matches!(
+                    config.select(unsupported),
+                    Err(Error::Unsupported)
+                ));
+
+                // Unsupported known KDFs and unknown KDFs are filtered without
+                // changing the order of the remaining suites.
+                let start = encoded.len() - suites.len() * 4;
+                for kdf in [u16::from(Kdf::HkdfSha512), 0xffff] {
+                    encoded[start..start + 2].copy_from_slice(&kdf.to_be_bytes());
+                    assert_eq!(
+                        KeyConfig::decode(&encoded).unwrap().symmetric(),
+                        &suites[1..]
+                    );
+                }
+            }
+            assert!(matches!(
+                KeyConfig::new(KEY_ID, kem, vec![unsupported]),
+                Err(Error::Unsupported)
+            ));
+            assert!(matches!(
+                KeyConfig::derive(KEY_ID, kem, vec![unsupported], &[42; 32]),
+                Err(Error::Unsupported)
+            ));
+        }
+    }
+
     /// A configuration with no supported symmetric suites is rejected,
     /// and dropped from a list.
     /// Reserved (0x0000) suites are never supported.
