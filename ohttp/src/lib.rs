@@ -29,9 +29,9 @@ use log::trace;
 #[cfg(feature = "nss")]
 use crate::nss::{
     PublicKey, SymKey,
-    aead::{Aead, Mode, NONCE_LEN},
-    hkdf::{Hkdf, KeyMechanism},
-    hpke::{Config as HpkeConfig, Exporter, HpkeR, HpkeS},
+    aead::{Aead, NONCE_LEN},
+    hkdf::Hkdf,
+    hpke::{HpkeR, HpkeS},
     random,
 };
 #[cfg(feature = "stream")]
@@ -39,16 +39,21 @@ use crate::stream::{ClientRequest as StreamClient, ServerRequest as ServerReques
 pub use crate::{
     config::{KeyConfig, SymmetricSuite},
     err::Error,
+    hpke::Exporter,
 };
-use crate::{err::Res, hpke::Aead as AeadId};
+use crate::{
+    crypto::Mode,
+    err::Res,
+    hpke::{Aead as AeadId, Config as HpkeConfig, KeyMechanism},
+};
 #[cfg(feature = "rust-hpke")]
 use crate::{
     rand::random,
     rh::{
         SymKey,
-        aead::{Aead, Mode, NONCE_LEN},
-        hkdf::{Hkdf, KeyMechanism},
-        hpke::{Config as HpkeConfig, Exporter, HpkeR, HpkeS, PublicKey},
+        aead::{Aead, NONCE_LEN},
+        hkdf::Hkdf,
+        hpke::{HpkeR, HpkeS, PublicKey},
     },
 };
 
@@ -64,7 +69,7 @@ pub type KeyId = u8;
 
 pub fn init() {
     #[cfg(feature = "nss")]
-    nss::init();
+    nss::init().expect("nss initialization error");
 }
 
 /// Construct the info parameter we use to initialize an `HpkeS` instance.
@@ -149,7 +154,7 @@ impl ClientRequest {
         let mut enc_request = header;
         enc_request.reserve_exact(extra);
 
-        let enc = hpke.enc()?;
+        let enc = hpke.enc()?.to_vec();
         enc_request.extend_from_slice(&enc);
 
         let mut ct = hpke.seal(&[], request)?;

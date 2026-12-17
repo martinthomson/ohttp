@@ -1,177 +1,78 @@
-use std::{mem, os::raw::c_int};
+use nss_rs::SymKey;
+pub use nss_rs::aead::{AeadAlgorithms, Mode as NssMode, NONCE_LEN};
 
-use log::trace;
-
-use super::{
-    err::secstatus_to_res,
-    p11::{
-        Item, SymKey, c_int_len,
-        sys::{
-            self, CK_ATTRIBUTE_TYPE, CK_GENERATOR_FUNCTION, CK_MECHANISM_TYPE, CKA_DECRYPT,
-            CKA_ENCRYPT, CKA_NSS_MESSAGE, CKG_GENERATE_COUNTER_XOR, CKG_NO_GENERATE, CKM_AES_GCM,
-            CKM_CHACHA20_POLY1305, PK11_AEADOp, PK11_CreateContextBySymKey, PK11Context, PRBool,
-        },
-    },
-};
 use crate::{
-    Hex,
-    crypto::{Decrypt, Encrypt, next_sequence},
+    AeadId,
+    crypto::{Decrypt, Encrypt, Mode, next_sequence},
     err::{Error, Res},
-    hpke::Aead as AeadId,
 };
 
-/// All the nonces are the same length.  Exploit that.
-pub const NONCE_LEN: usize = 12;
-/// The portion of the nonce that is a counter.
-const COUNTER_LEN: usize = mem::size_of::<SequenceNumber>();
-/// The NSS API insists on us identifying the tag separately, which is awful.
-/// All of the AEAD functions here have a tag of this length, so use a fixed offset.
-const TAG_LEN: usize = 16;
-
-pub type SequenceNumber = u64;
-
-unsafe fn destroy_aead_context(ctx: *mut PK11Context) {
-    unsafe {
-        sys::PK11_DestroyContext(ctx, PRBool::from(true));
-    }
-}
-scoped_ptr!(Context, PK11Context, destroy_aead_context);
-
-unsafe impl Send for Context {}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    Encrypt,
-    Decrypt,
-}
-
-impl Mode {
-    fn p11mode(self) -> CK_ATTRIBUTE_TYPE {
-        CK_ATTRIBUTE_TYPE::from(
-            CKA_NSS_MESSAGE
-                | match self {
-                    Self::Encrypt => CKA_ENCRYPT,
-                    Self::Decrypt => CKA_DECRYPT,
-                },
-        )
+impl From<AeadId> for AeadAlgorithms {
+    fn from(v: AeadId) -> Self {
+        match v {
+            AeadId::Aes128Gcm => Self::Aes128Gcm,
+            AeadId::Aes256Gcm => Self::Aes256Gcm,
+            AeadId::ChaCha20Poly1305 => Self::ChaCha20Poly1305,
+        }
     }
 }
 
-/// This is an AEAD instance that uses the
+impl From<NssMode> for Mode {
+    fn from(v: NssMode) -> Self {
+        match v {
+            NssMode::Encrypt => Self::Encrypt,
+            NssMode::Decrypt => Self::Decrypt,
+        }
+    }
+}
+
+impl From<Mode> for NssMode {
+    fn from(v: Mode) -> Self {
+        match v {
+            Mode::Encrypt => Self::Encrypt,
+            Mode::Decrypt => Self::Decrypt,
+        }
+    }
+}
+
 pub struct Aead {
-    mode: Mode,
-    #[allow(dead_code)]
+    inner: nss_rs::aead::Aead,
     algorithm: AeadId,
-    ctx: Context,
-    nonce_base: [u8; NONCE_LEN],
-    decrypt_counter: SequenceNumber,
+    seq: u64,
 }
 
 impl Aead {
-    fn mech(algorithm: AeadId) -> CK_MECHANISM_TYPE {
-        CK_MECHANISM_TYPE::from(match algorithm {
-            // The key size determines which AES variant is used.
-            AeadId::Aes128Gcm | AeadId::Aes256Gcm => CKM_AES_GCM,
-            AeadId::ChaCha20Poly1305 => CKM_CHACHA20_POLY1305,
-        })
-    }
-
-    #[cfg(test)]
-    pub fn import_key(algorithm: AeadId, key: &[u8]) -> Res<SymKey> {
-        let slot = super::p11::Slot::internal()?;
-        let ptr = unsafe {
-            sys::PK11_ImportSymKey(
-                slot.ptr(),
-                Self::mech(algorithm),
-                sys::PK11Origin::PK11_OriginUnwrap,
-                sys::CK_ATTRIBUTE_TYPE::from(CKA_NSS_MESSAGE | sys::CKA_ENCRYPT | sys::CKA_DECRYPT),
-                &mut super::p11::Item::wrap(key),
-                std::ptr::null_mut(),
-            )
-        };
-        SymKey::from_ptr(ptr)
-    }
-
     pub fn new(
         mode: Mode,
-        algorithm: AeadId,
+        algorithm: crate::AeadId,
         key: &SymKey,
         nonce_base: [u8; NONCE_LEN],
     ) -> Res<Self> {
-        trace!("New AEAD: key={key:?} nonce_base={n}", n = Hex(&nonce_base));
-
-        let ptr = unsafe {
-            PK11_CreateContextBySymKey(
-                Self::mech(algorithm),
-                mode.p11mode(),
-                key.ptr(),
-                &Item::wrap(&nonce_base[..]),
-            )
-        };
         Ok(Self {
-            mode,
+            inner: nss_rs::aead::Aead::new(
+                NssMode::from(mode),
+                AeadAlgorithms::from(algorithm),
+                key,
+                nonce_base,
+            )?,
             algorithm,
-            ctx: Context::from_ptr(ptr)?,
-            nonce_base,
-            decrypt_counter: 0,
+            seq: 0,
         })
     }
 
-    fn do_open(ctx: &Context, aad: &[u8], ct: &[u8], nonce: &mut [u8], gfun: u32) -> Res<Vec<u8>> {
-        let pt_expected = ct.len().checked_sub(TAG_LEN).ok_or(Error::Truncated)?;
-        let maxout = c_int_len(ct.len())?;
-        let aad_len = c_int_len(aad.len())?;
-        let nonce_len = c_int_len(nonce.len())?;
-        let tag_len = c_int_len(TAG_LEN)?;
-        let input_len = maxout - tag_len;
-        let mut tag = [0; TAG_LEN];
-        tag.copy_from_slice(&ct[pt_expected..]);
-        let mut pt = vec![0; ct.len()]; // NSS needs more space than it uses for plaintext.
-        let mut pt_len: c_int = 0;
-        secstatus_to_res(unsafe {
-            PK11_AEADOp(
-                ctx.ptr(),
-                CK_GENERATOR_FUNCTION::from(gfun),
-                c_int_len(NONCE_LEN - COUNTER_LEN)?, // Fixed portion of the nonce.
-                nonce.as_mut_ptr(),
-                nonce_len,
-                aad.as_ptr(),
-                aad_len,
-                pt.as_mut_ptr(),
-                &raw mut pt_len,
-                maxout,
-                tag.as_mut_ptr(),
-                tag_len,
-                ct.as_ptr(),
-                input_len,
-            )
-        })?;
-        if pt_len != input_len {
-            return Err(Error::Internal);
-        }
-        pt.truncate(pt_expected);
+    fn open_seq<'a>(&mut self, seq: u64, aad: &[u8], ct: &'a mut [u8]) -> Res<&'a [u8]> {
+        // TODO: NSS doesn't have an decrypt-in-place option; add one.
+        let v = self.inner.decrypt(aad, seq, ct)?;
+        let pt = &mut ct[..v.len()];
+        pt.copy_from_slice(&v);
         Ok(pt)
-    }
-
-    pub fn open_seq(&mut self, aad: &[u8], seq: SequenceNumber, ct: &[u8]) -> Res<Vec<u8>> {
-        assert_eq!(self.mode, Mode::Decrypt);
-        let mut nonce = self.nonce_base;
-        for (i, n) in nonce.iter_mut().rev().take(COUNTER_LEN).enumerate() {
-            *n ^= u8::try_from((seq >> (8 * i)) & 0xff).unwrap();
-        }
-
-        Self::do_open(&self.ctx, aad, ct, &mut nonce, CKG_NO_GENERATE)
     }
 }
 
 impl Decrypt for Aead {
-    fn open(&mut self, aad: &[u8], ct: &[u8]) -> Res<Vec<u8>> {
-        assert_eq!(self.mode, Mode::Decrypt);
-        // Note: NSS doesn't do any nonce generation for decryption, which is CRAZY.
-        // As in HPKE, only a successful open uses up a sequence number.
-        let next = next_sequence(self.decrypt_counter)?;
-        let pt = self.open_seq(aad, self.decrypt_counter, ct)?;
-        self.decrypt_counter = next;
+    fn open_in_place<'a>(&mut self, aad: &[u8], ct: &'a mut [u8]) -> Res<&'a [u8]> {
+        let pt = self.open_seq(self.seq, aad, ct)?;
+        self.seq = next_sequence(self.seq)?;
         Ok(pt)
     }
 
@@ -181,46 +82,15 @@ impl Decrypt for Aead {
 }
 
 impl Encrypt for Aead {
-    fn seal(&mut self, aad: &[u8], pt: &[u8]) -> Res<Vec<u8>> {
-        assert_eq!(self.mode, Mode::Encrypt);
-        // A copy for the nonce generator to write into.  But we don't use the value.
-        let mut nonce = self.nonce_base;
-
-        // Ciphertext with enough space for the tag.
-        // Even though we give the operation a separate buffer for the tag,
-        // reserve the capacity on allocation.
-        let size = pt.len().checked_add(TAG_LEN).ok_or(Error::Internal)?;
-        let maxout = c_int_len(size)?;
-        let aad_len = c_int_len(aad.len())?;
-        let tag_len = c_int_len(TAG_LEN)?;
-        let input_len = maxout - tag_len;
-        let mut ct = vec![0; size];
-        let mut ct_len: c_int = 0;
-        let mut tag = [0; TAG_LEN];
-        secstatus_to_res(unsafe {
-            PK11_AEADOp(
-                self.ctx.ptr(),
-                CK_GENERATOR_FUNCTION::from(CKG_GENERATE_COUNTER_XOR),
-                c_int_len(NONCE_LEN - COUNTER_LEN)?, // Fixed portion of the nonce.
-                nonce.as_mut_ptr(),
-                c_int_len(nonce.len())?,
-                aad.as_ptr(),
-                aad_len,
-                ct.as_mut_ptr(),
-                &raw mut ct_len,
-                maxout,
-                tag.as_mut_ptr(),
-                tag_len,
-                pt.as_ptr(),
-                input_len,
-            )
-        })?;
-        if ct_len != input_len {
-            return Err(Error::Internal);
-        }
-        ct.truncate(pt.len());
-        ct.extend_from_slice(&tag);
-        Ok(ct)
+    fn seal_in_place<'a>(&mut self, aad: &[u8], pt: &'a mut [u8]) -> Res<&'a [u8]> {
+        // TODO: NSS doesn't have an encrypt-in-place option; add one.
+        let cut = pt
+            .len()
+            .checked_sub(self.algorithm.n_t())
+            .ok_or(Error::Truncated)?;
+        let v = self.inner.encrypt(aad, &pt[..cut])?;
+        pt.copy_from_slice(&v);
+        Ok(pt)
     }
 
     fn alg(&self) -> AeadId {
@@ -231,14 +101,14 @@ impl Encrypt for Aead {
 #[cfg(test)]
 mod test {
     use log::trace;
+    use nss_rs::aead::{Aead as NssAead, SequenceNumber};
 
-    use super::{
-        super::{super::hpke::Aead as AeadId, init},
-        Aead, Mode, NONCE_LEN, SequenceNumber,
-    };
+    use super::{Aead, AeadAlgorithms, NONCE_LEN};
     use crate::{
         Hex,
-        crypto::{Decrypt, Encrypt},
+        crypto::{Decrypt, Encrypt, Mode},
+        hpke::Aead as AeadId,
+        init,
     };
 
     /// Check that the first invocation of encryption matches expected values.
@@ -252,7 +122,7 @@ mod test {
         ct: &[u8],
     ) {
         init();
-        let k = Aead::import_key(algorithm, key).unwrap();
+        let k = NssAead::import_key(AeadAlgorithms::from(algorithm), key).unwrap();
 
         let mut enc = Aead::new(Mode::Encrypt, algorithm, &k, *nonce).unwrap();
         let ciphertext = enc.seal(aad, pt).unwrap();
@@ -272,14 +142,15 @@ mod test {
         pt: &[u8],
         ct: &[u8],
     ) {
-        let k = Aead::import_key(algorithm, key).unwrap();
+        let k = NssAead::import_key(AeadAlgorithms::try_from(algorithm).unwrap(), key).unwrap();
         let mut dec = Aead::new(Mode::Decrypt, algorithm, &k, *nonce).unwrap();
+        let mut buf = ct.to_vec();
         let plaintext = if seq == 0 {
-            dec.open(aad, ct).unwrap()
+            dec.open_in_place(aad, &mut buf).unwrap()
         } else {
-            dec.open_seq(aad, seq, ct).unwrap()
+            dec.open_seq(seq, aad, &mut buf).unwrap()
         };
-        assert_eq!(&plaintext[..], pt);
+        assert_eq!(plaintext, pt);
     }
 
     /// This tests the AEAD in QUIC in combination with the HKDF code.
@@ -384,7 +255,7 @@ mod test {
         const NONCE: [u8; NONCE_LEN] = [0; NONCE_LEN];
 
         init();
-        let k = Aead::import_key(ALG, KEY).unwrap();
+        let k = nss_rs::aead::Aead::import_key(AeadAlgorithms::from(ALG), KEY).unwrap();
 
         let mut e = Aead::new(Mode::Encrypt, ALG, &k, NONCE).unwrap();
         let mut d = Aead::new(Mode::Decrypt, ALG, &k, NONCE).unwrap();

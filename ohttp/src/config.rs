@@ -5,16 +5,14 @@ use byteorder::{NetworkEndian, ReadBytesExt, WriteBytesExt};
 #[cfg(feature = "nss")]
 use crate::nss::{
     PrivateKey, PublicKey,
-    hpke::{Config as HpkeConfig, HpkeR, generate_key_pair},
+    hpke::{HpkeR, generate_key_pair},
 };
 #[cfg(feature = "rust-hpke")]
-use crate::rh::hpke::{
-    Config as HpkeConfig, HpkeR, PrivateKey, PublicKey, derive_key_pair, generate_key_pair,
-};
+use crate::rh::hpke::{HpkeR, PrivateKey, PublicKey, derive_key_pair, generate_key_pair};
 use crate::{
     KeyData, KeyId,
     err::{Error, Res},
-    hpke::{Aead as AeadId, Kdf, Kem},
+    hpke::{Aead as AeadId, Config as HpkeConfig, Kdf, Kem},
 };
 
 /// A tuple of KDF and AEAD identifiers.
@@ -86,7 +84,7 @@ impl KeyConfig {
     /// This is the encoding defined for the KEM in use,
     /// which is the same as the value that appears in the encoded configuration.
     pub fn encoded_public_key(&self) -> Res<Vec<u8>> {
-        self.public_key().key_data()
+        <PublicKey as KeyData>::key_data(self.public_key())
     }
 
     /// The secret key for this configuration, if present.

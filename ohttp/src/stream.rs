@@ -12,9 +12,9 @@ use futures::{AsyncRead, AsyncWrite};
 use pin_project::pin_project;
 
 use crate::{
-    Aead, Error, HpkeConfig, HpkeR, HpkeS, KeyConfig, KeyId, Mode, PublicKey, REQUEST_HEADER_LEN,
-    SymKey, build_info,
-    crypto::{Decrypt, Encrypt},
+    Aead, Error, HpkeConfig, HpkeR, HpkeS, KeyConfig, KeyId, PublicKey, REQUEST_HEADER_LEN, SymKey,
+    build_info,
+    crypto::{Decrypt, Encrypt, Mode},
     entropy,
     err::{Res, duplicate_io},
     export_secret, make_aead, random,
@@ -210,8 +210,7 @@ impl<D> ClientRequest<D> {
         let mut header = Vec::from(&info[INFO_REQUEST.len() + 1..]);
         debug_assert_eq!(header.len(), REQUEST_HEADER_LEN);
 
-        let mut e = hpke.enc()?;
-        header.append(&mut e);
+        header.extend_from_slice(hpke.enc()?);
 
         Ok(Self {
             writer: ChunkWriter {
@@ -230,7 +229,7 @@ impl<D> ClientRequest<D> {
     /// That includes the round trip time between client and gateway,
     /// which might reveal information about the location of the client.
     pub fn response<R>(&self, src: R) -> Res<ClientResponse<R>> {
-        let enc = self.writer.cipher.enc()?;
+        let enc = self.writer.cipher.enc()?.to_vec();
         let secret = export_secret(
             &self.writer.cipher,
             LABEL_RESPONSE,

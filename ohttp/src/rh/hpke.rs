@@ -1,12 +1,12 @@
 use std::{ops::Deref, sync::Arc};
 
 use ::hpke as rust_hpke;
-use ::hpke::inout::InOutBuf;
 use hpke::kem::{DhP256HkdfSha256, DhP384HkdfSha384, DhP521HkdfSha512};
 use log::trace;
 use rust_hpke::{
     Deserializable, OpModeR, OpModeS, Serializable,
     aead::{AeadCtxR, AeadCtxS, AeadTag, AesGcm128, AesGcm256, ChaCha20Poly1305},
+    inout::InOutBuf,
     kdf::HkdfSha256,
     kem::{Kem as KemTrait, X25519HkdfSha256, XWing},
     setup_receiver, setup_sender,
@@ -16,59 +16,8 @@ use super::SymKey;
 use crate::{
     Error, Hex, Res,
     crypto::{Decrypt, Encrypt},
-    hpke::{Aead, Kdf, Kem},
+    hpke::{Aead, Config, Exporter, Kdf, Kem},
 };
-
-/// Configuration for `Hpke`.
-#[derive(Clone, Copy)]
-pub struct Config {
-    kem: Kem,
-    kdf: Kdf,
-    aead: Aead,
-}
-
-impl Config {
-    pub fn new(kem: Kem, kdf: Kdf, aead: Aead) -> Self {
-        Self { kem, kdf, aead }
-    }
-
-    pub fn kem(self) -> Kem {
-        self.kem
-    }
-
-    pub fn kdf(self) -> Kdf {
-        self.kdf
-    }
-
-    pub fn aead(self) -> Aead {
-        self.aead
-    }
-
-    pub(crate) fn ciphertext_len(self, plaintext_len: usize) -> Res<usize> {
-        self.aead.ciphertext_len(plaintext_len)
-    }
-
-    pub fn supported(self) -> bool {
-        matches!(
-            self.kem,
-            Kem::X25519Sha256 | Kem::P256Sha256 | Kem::P384Sha384 | Kem::P521Sha512 | Kem::XWing
-        ) && self.kdf == Kdf::HkdfSha256
-            && matches!(
-                self.aead,
-                Aead::Aes128Gcm | Aead::Aes256Gcm | Aead::ChaCha20Poly1305
-            )
-    }
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            kem: Kem::X25519Sha256,
-            kdf: Kdf::HkdfSha256,
-            aead: Aead::Aes128Gcm,
-        }
-    }
-}
 
 /// Generate the `PublicKey`/`PrivateKey` enums and the KEM-parameterized free
 /// functions (`generate_key_pair`, `derive_key_pair`) plus `HpkeR::decode_public_key`
@@ -193,13 +142,16 @@ macro_rules! hpke_contexts {
         }
 
         impl SenderContext {
-            fn seal(&mut self, plaintext: &mut [u8], aad: &[u8]) -> Res<Vec<u8>> {
-                let buf = InOutBuf::from(plaintext);
+            fn seal<'a>(&mut self, aad: &[u8], plaintext: &'a mut [u8]) -> Res<&'a [u8]> {
                 Ok(match self {
                     $(
                         Self::$variant(context) => {
-                            let tag = context.seal_inout_detached(buf, aad)?;
-                            Vec::from(tag.to_bytes().as_slice())
+                            let taglen = AeadTag::<$aead>::size();
+                            let cutpoint = plaintext.len().checked_sub(taglen).ok_or(Error::Truncated)?;
+                            let (pt, tag) = plaintext.split_at_mut(cutpoint);
+                            let buf = InOutBuf::from(&mut pt[..]);
+                            context.seal_inout_detached(buf, aad)?.write_exact(tag);
+                            plaintext
                         }
                     )*
                 })
@@ -220,12 +172,9 @@ macro_rules! hpke_contexts {
         impl HpkeS {
             /// Create a new context that uses the KEM mode for sending.
             pub fn new(config: Config, pk_r: &PublicKey, info: &[u8]) -> Res<Self> {
-                let (context, enc) = match (config, pk_r) {
+                let (context, enc) = match (config.kem(), config.kdf(), config.aead(), pk_r) {
                     $(
-                        (
-                            Config { kem: $kem_id, kdf: Kdf::HkdfSha256, aead: $aead_id },
-                            $pk(pk_r),
-                        ) => {
+                        ($kem_id, Kdf::HkdfSha256, $aead_id, $pk(pk_r)) => {
                             let (enc, context) =
                                 setup_sender::<$aead, HkdfSha256, $kem>(&OpModeS::Base, pk_r, info)?;
                             (
@@ -249,15 +198,12 @@ macro_rules! hpke_contexts {
         }
 
         impl ReceiverContext {
-            fn open<'a>(&mut self, ciphertext: &'a mut [u8], aad: &[u8]) -> Res<&'a [u8]> {
+            fn open<'a>(&mut self, aad: &[u8], ciphertext: &'a mut [u8]) -> Res<&'a [u8]> {
                 Ok(match self {
                     $(
                         Self::$variant(context) => {
-                            if ciphertext.len() < AeadTag::<$aead>::size() {
-                                return Err(Error::Truncated);
-                            }
-                            let (ct, tag_slice) = ciphertext
-                                .split_at_mut(ciphertext.len() - AeadTag::<$aead>::size());
+                            let plaintext_len = ciphertext.len().checked_sub(AeadTag::<$aead>::size()).ok_or(Error::Truncated)?;
+                            let (ct, tag_slice) = ciphertext.split_at_mut(plaintext_len);
                             let mut ct = InOutBuf::from(ct);
                             let tag = AeadTag::<$aead>::from_bytes(tag_slice)?;
                             context.open_inout_detached(ct.reborrow(), aad, &tag)?;
@@ -289,12 +235,9 @@ macro_rules! hpke_contexts {
                 enc: &[u8],
                 info: &[u8],
             ) -> Res<Self> {
-                let context = match (config, sk_r) {
+                let context = match (config.kem(), config.kdf(), config.aead(), sk_r) {
                     $(
-                        (
-                            Config { kem: $kem_id, kdf: Kdf::HkdfSha256, aead: $aead_id },
-                            $sk(sk_r),
-                        ) => {
+                        ($kem_id, Kdf::HkdfSha256, $aead_id, $sk(sk_r)) => {
                             let enc = <$kem as KemTrait>::EncappedKey::from_bytes(enc)?;
                             let context = setup_receiver::<$aead, HkdfSha256, $kem>(
                                 &OpModeR::Base,
@@ -331,11 +274,7 @@ hpke_contexts! {
     { XWingChaCha, Kem::XWing, XWing, Aead::ChaCha20Poly1305, ChaCha20Poly1305, PublicKey::XWing, PrivateKey::XWing },
 }
 
-pub trait Exporter {
-    fn export(&self, info: &[u8], len: usize) -> Res<SymKey>;
-}
-
-#[allow(clippy::module_name_repetitions)]
+#[expect(clippy::module_name_repetitions, reason = "standard name")]
 pub struct HpkeS {
     context: SenderContext,
     enc: Vec<u8>,
@@ -348,18 +287,15 @@ impl HpkeS {
     }
 
     /// Get the encapsulated KEM secret.
-    #[allow(clippy::unnecessary_wraps)]
-    pub fn enc(&self) -> Res<Vec<u8>> {
-        Ok(self.enc.clone())
+    #[expect(clippy::unnecessary_wraps, reason = "API consistency")]
+    pub fn enc(&self) -> Res<&[u8]> {
+        Ok(&self.enc)
     }
 }
 
 impl Encrypt for HpkeS {
-    fn seal(&mut self, aad: &[u8], pt: &[u8]) -> Res<Vec<u8>> {
-        let mut buf = pt.to_owned();
-        let mut tag = self.context.seal(&mut buf, aad)?;
-        buf.append(&mut tag);
-        Ok(buf)
+    fn seal_in_place<'a>(&mut self, aad: &[u8], pt: &'a mut [u8]) -> Res<&'a [u8]> {
+        self.context.seal(aad, pt)
     }
 
     fn alg(&self) -> Aead {
@@ -395,11 +331,8 @@ impl HpkeR {
 }
 
 impl Decrypt for HpkeR {
-    fn open(&mut self, aad: &[u8], ct: &[u8]) -> Res<Vec<u8>> {
-        let mut buf = ct.to_owned();
-        let pt_len = self.context.open(&mut buf, aad)?.len();
-        buf.truncate(pt_len);
-        Ok(buf)
+    fn open_in_place<'a>(&mut self, aad: &[u8], ct: &'a mut [u8]) -> Res<&'a [u8]> {
+        self.context.open(aad, ct)
     }
 
     fn alg(&self) -> Aead {
@@ -455,17 +388,13 @@ mod test {
     fn seal_open(aead: Aead, kem: Kem) {
         // Setup
         init();
-        let cfg = Config {
-            kem,
-            aead,
-            ..Config::default()
-        };
+        let cfg = Config::new(kem, crate::hpke::Kdf::HkdfSha256, aead);
         assert!(cfg.supported());
         let (sk_r, pk_r) = generate_key_pair(cfg.kem()).unwrap();
 
         // Send
         let mut hpke_s = HpkeS::new(cfg, &pk_r, INFO).unwrap();
-        let enc = hpke_s.enc().unwrap();
+        let enc = hpke_s.enc().unwrap().to_vec();
         let ct = hpke_s.seal(AAD, PT).unwrap();
 
         // Receive

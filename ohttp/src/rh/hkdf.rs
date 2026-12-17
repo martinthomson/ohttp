@@ -8,25 +8,10 @@ use super::SymKey;
 use crate::{
     Hex,
     err::{Error, Res},
-    hpke::{Aead, Kdf},
+    hpke::{Kdf, KeyMechanism},
 };
 
 #[derive(Clone, Copy)]
-pub enum KeyMechanism {
-    Aead(Aead),
-    #[allow(dead_code)] // We don't use this one.
-    Hkdf,
-}
-
-impl KeyMechanism {
-    fn len(self) -> usize {
-        match self {
-            Self::Aead(a) => a.n_k(),
-            Self::Hkdf => 0, // Let the underlying module decide.
-        }
-    }
-}
-
 pub enum Hkdf {
     Sha256,
     Sha384,
@@ -49,7 +34,7 @@ impl Hkdf {
     }
 
     #[allow(clippy::unnecessary_wraps)]
-    pub fn extract(&self, salt: &[u8], ikm: &SymKey) -> Res<SymKey> {
+    pub fn extract(self, salt: &[u8], ikm: &SymKey) -> Res<SymKey> {
         let prk = match self {
             Self::Sha256 => {
                 SymKey::from(HkdfImpl::<Sha256>::extract(Some(salt), &ikm.0).0.as_slice())
@@ -68,8 +53,12 @@ impl Hkdf {
         Ok(prk)
     }
 
-    pub fn expand_key(&self, prk: &SymKey, info: &[u8], key_mech: KeyMechanism) -> Res<SymKey> {
-        let okm = SymKey::from(self.expand_data(prk, info, key_mech.len())?);
+    pub fn expand_key(self, prk: &SymKey, info: &[u8], key_mech: KeyMechanism) -> Res<SymKey> {
+        let len = match key_mech {
+            KeyMechanism::Aead(aead) => aead.n_k(),
+            KeyMechanism::Hkdf => 0,
+        };
+        let okm = SymKey::from(self.expand_data(prk, info, len)?);
         trace!(
             "HKDF expand_key: prk={prk:?} info={info} okm={okm:?}",
             info = Hex(&info),
@@ -77,7 +66,7 @@ impl Hkdf {
         Ok(okm)
     }
 
-    pub fn expand_data(&self, prk: &SymKey, info: &[u8], len: usize) -> Res<Vec<u8>> {
+    pub fn expand_data(self, prk: &SymKey, info: &[u8], len: usize) -> Res<Vec<u8>> {
         let mut okm = vec![0; len];
         match self {
             Self::Sha256 => {

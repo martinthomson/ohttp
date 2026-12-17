@@ -10,7 +10,7 @@ macro_rules! convert_enum {
             $($(#[$vmeta])* $vname $(= $val)?,)*
         }
 
-        impl std::convert::TryFrom<u16> for $name {
+        impl ::std::convert::TryFrom<u16> for $name {
             type Error = crate::Error;
 
             fn try_from(v: u16) -> Result<Self, Self::Error> {
@@ -23,7 +23,7 @@ macro_rules! convert_enum {
             }
         }
 
-        impl std::convert::From<$name> for u16 {
+        impl ::std::convert::From<$name> for u16 {
             fn from(v: $name) -> u16 {
                 v as u16
             }
@@ -131,4 +131,76 @@ fn ciphertext_len_checks_overflow() {
         aead.ciphertext_len(max_plaintext_len + 1),
         Err(Error::Internal)
     ));
+}
+
+pub trait Exporter {
+    fn export(&self, info: &[u8], len: usize) -> crate::err::Res<crate::SymKey>;
+}
+
+pub enum KeyMechanism {
+    Aead(Aead),
+    Hkdf,
+}
+
+/// Configuration for `Hpke`.
+#[derive(Clone, Copy)]
+pub struct Config {
+    kem: Kem,
+    kdf: Kdf,
+    aead: Aead,
+}
+
+impl Config {
+    #[must_use]
+    pub fn new(kem: Kem, kdf: Kdf, aead: Aead) -> Self {
+        Self { kem, kdf, aead }
+    }
+
+    #[must_use]
+    pub fn kem(self) -> Kem {
+        self.kem
+    }
+
+    #[must_use]
+    pub fn kdf(self) -> Kdf {
+        self.kdf
+    }
+
+    #[must_use]
+    pub fn aead(self) -> Aead {
+        self.aead
+    }
+
+    pub(crate) fn ciphertext_len(self, plaintext_len: usize) -> Res<usize> {
+        self.aead.ciphertext_len(plaintext_len)
+    }
+
+    #[cfg(feature = "nss")]
+    #[must_use]
+    pub fn supported(self) -> bool {
+        nss_rs::hpke::Config::try_from(self).is_ok_and(nss_rs::hpke::Config::supported)
+    }
+
+    #[cfg(not(feature = "nss"))]
+    #[must_use]
+    pub fn supported(self) -> bool {
+        matches!(
+            self.kem,
+            Kem::X25519Sha256 | Kem::P256Sha256 | Kem::P384Sha384 | Kem::P521Sha512 | Kem::XWing
+        ) && self.kdf == Kdf::HkdfSha256
+            && matches!(
+                self.aead,
+                Aead::Aes128Gcm | Aead::Aes256Gcm | Aead::ChaCha20Poly1305
+            )
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            kem: Kem::X25519Sha256,
+            kdf: Kdf::HkdfSha256,
+            aead: Aead::Aes128Gcm,
+        }
+    }
 }

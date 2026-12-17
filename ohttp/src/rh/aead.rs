@@ -1,12 +1,15 @@
 use std::convert::TryFrom;
 
-use ::aead::{Aead as _, Key, KeyInit, Nonce, Payload};
+use ::aead::{
+    AeadCore, AeadInOut as _, Key, KeyInit, Nonce, Tag, array::typenum::Unsigned, inout::InOutBuf,
+};
 use ::aes_gcm::{Aes128Gcm, Aes256Gcm};
 use ::chacha20poly1305::ChaCha20Poly1305;
 
 use super::SymKey;
 use crate::{
-    crypto::{Decrypt, Encrypt, next_sequence},
+    Error,
+    crypto::{Decrypt, Encrypt, Mode, SequenceNumber, next_sequence},
     err::Res,
     hpke::Aead as AeadId,
 };
@@ -15,43 +18,68 @@ use crate::{
 pub const NONCE_LEN: usize = 12;
 const COUNTER_LEN: usize = 8;
 
-type SequenceNumber = u64;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    Encrypt,
-    Decrypt,
-}
-
+macro_rules! aead_engine_impl {
+    ($($id:ident: $aead:ty),* $(,)?) => {
 enum AeadEngine {
-    Aes128Gcm(Box<Aes128Gcm>),
-    Aes256Gcm(Box<Aes256Gcm>),
-    ChaCha20Poly1305(Box<ChaCha20Poly1305>),
+    $($id(Box<$aead>) ),*
 }
 
-// Dispatch functions; this just shows how janky that this sort of abstraction can be.
-// If this grows too much, this is fairly clearly responsive to using a macro.
 impl AeadEngine {
-    fn encrypt(&mut self, nonce: &[u8], pt: Payload) -> Res<Vec<u8>> {
-        let tag = match self {
-            Self::Aes128Gcm(e) => e.encrypt(&Nonce::<Aes128Gcm>::try_from(nonce)?, pt)?,
-            Self::Aes256Gcm(e) => e.encrypt(&Nonce::<Aes256Gcm>::try_from(nonce)?, pt)?,
-            Self::ChaCha20Poly1305(e) => {
-                e.encrypt(&Nonce::<ChaCha20Poly1305>::try_from(nonce)?, pt)?
-            }
-        };
-        Ok(tag)
+    fn new(algorithm: AeadId, key: &SymKey) -> Res<Self> {
+        Ok(match algorithm {
+            $(
+                AeadId::$id => Self::$id(Box::new(<$aead>::new(
+                    &Key::<$aead>::try_from(key.as_ref())?,
+                ))),
+            )*
+        })
     }
-    fn decrypt(&mut self, nonce: &[u8], pt: Payload) -> Res<Vec<u8>> {
-        let tag = match self {
-            Self::Aes128Gcm(e) => e.decrypt(&Nonce::<Aes128Gcm>::try_from(nonce)?, pt)?,
-            Self::Aes256Gcm(e) => e.decrypt(&Nonce::<Aes256Gcm>::try_from(nonce)?, pt)?,
-            Self::ChaCha20Poly1305(e) => {
-                e.decrypt(&Nonce::<ChaCha20Poly1305>::try_from(nonce)?, pt)?
-            }
+
+    fn encrypt<'a>(&self, nonce: &[u8], aad: &[u8], buf: &'a mut [u8]) -> Res<&'a [u8]> {
+        let (pt, tag) =
+            buf.split_at_mut(buf.len().checked_sub(self.n_t()).ok_or(Error::Truncated)?);
+        let inout = InOutBuf::from(&mut pt[..]);
+        let tagout = match self {
+            $(
+                Self::$id(e) => {
+                    e.encrypt_inout_detached(&Nonce::<$aead>::try_from(nonce)?, aad, inout)?
+                }
+            )*
         };
-        Ok(tag)
+        tag.copy_from_slice(tagout.as_slice());
+        Ok(buf)
     }
+
+    fn decrypt<'a>(&self, nonce: &[u8], aad: &[u8], buf: &'a mut [u8]) -> Res<&'a [u8]> {
+        let (ct, tag) =
+            buf.split_at_mut(buf.len().checked_sub(self.n_t()).ok_or(Error::Truncated)?);
+        let mut ct = InOutBuf::from(ct);
+        match self {
+            $(
+                Self::$id(e) => e.decrypt_inout_detached(
+                    &Nonce::<$aead>::try_from(nonce)?,
+                    aad,
+                    ct.reborrow(),
+                    &Tag::<$aead>::try_from(&tag[..])?,
+                )?,
+            )*
+        };
+        Ok(ct.into_out())
+    }
+
+    fn n_t(&self) -> usize {
+        match self {
+            $(Self::$id(_) => <<$aead as AeadCore>::TagSize as Unsigned>::USIZE, )*
+        }
+    }
+}
+    };
+}
+
+aead_engine_impl! {
+    Aes128Gcm: Aes128Gcm,
+    Aes256Gcm: Aes256Gcm,
+    ChaCha20Poly1305: ChaCha20Poly1305,
 }
 
 /// A switch-hitting AEAD that uses a selected primitive.
@@ -72,25 +100,10 @@ impl Aead {
         key: &SymKey,
         nonce_base: [u8; NONCE_LEN],
     ) -> Res<Self> {
-        let aead = match algorithm {
-            AeadId::Aes128Gcm => AeadEngine::Aes128Gcm(Box::new(Aes128Gcm::new(
-                &Key::<Aes128Gcm>::try_from(key.as_ref())?,
-            ))),
-            AeadId::Aes256Gcm => AeadEngine::Aes256Gcm(Box::new(Aes256Gcm::new(
-                &Key::<Aes256Gcm>::try_from(key.as_ref())?,
-            ))),
-            AeadId::ChaCha20Poly1305 => {
-                AeadEngine::ChaCha20Poly1305(Box::new(ChaCha20Poly1305::new(&Key::<
-                    ChaCha20Poly1305,
-                >::try_from(
-                    key.as_ref()
-                )?)))
-            }
-        };
         Ok(Self {
             mode,
             algorithm,
-            engine: aead,
+            engine: AeadEngine::new(algorithm, key)?,
             nonce_base,
             seq: 0,
         })
@@ -110,19 +123,23 @@ impl Aead {
         nonce
     }
 
-    pub fn open_seq(&mut self, aad: &[u8], seq: SequenceNumber, ct: &[u8]) -> Res<Vec<u8>> {
+    pub fn open_seq<'a>(
+        &mut self,
+        seq: SequenceNumber,
+        aad: &[u8],
+        ct: &'a mut [u8],
+    ) -> Res<&'a [u8]> {
         assert_eq!(self.mode, Mode::Decrypt);
         let nonce = self.nonce(seq);
-        let pt = self.engine.decrypt(&nonce, Payload { msg: ct, aad })?;
-        Ok(pt)
+        self.engine.decrypt(&nonce, aad, ct)
     }
 }
 
 impl Decrypt for Aead {
-    fn open(&mut self, aad: &[u8], ct: &[u8]) -> Res<Vec<u8>> {
+    fn open_in_place<'a>(&mut self, aad: &[u8], ct: &'a mut [u8]) -> Res<&'a [u8]> {
         // As in HPKE, only a successful open uses up a sequence number.
         let next = next_sequence(self.seq)?;
-        let pt = self.open_seq(aad, self.seq, ct)?;
+        let pt = self.open_seq(self.seq, aad, ct)?;
         self.seq = next;
         Ok(pt)
     }
@@ -133,12 +150,12 @@ impl Decrypt for Aead {
 }
 
 impl Encrypt for Aead {
-    fn seal(&mut self, aad: &[u8], pt: &[u8]) -> Res<Vec<u8>> {
+    fn seal_in_place<'a>(&mut self, aad: &[u8], pt: &'a mut [u8]) -> Res<&'a [u8]> {
         assert_eq!(self.mode, Mode::Encrypt);
         // A copy for the nonce generator to write into.  But we don't use the value.
         let nonce = self.nonce(self.seq);
+        let ct = self.engine.encrypt(&nonce, aad, pt)?;
         self.seq = next_sequence(self.seq)?;
-        let ct = self.engine.encrypt(&nonce, Payload { msg: pt, aad })?;
         Ok(ct)
     }
 
@@ -192,8 +209,9 @@ mod test {
     ) {
         let k = Aead::import_key(algorithm, key).unwrap();
         let mut dec = Aead::new(Mode::Decrypt, algorithm, &k, *nonce).unwrap();
-        let plaintext = dec.open_seq(aad, seq, ct).unwrap();
-        assert_eq!(&plaintext[..], pt);
+        let mut buf = ct.to_vec();
+        let plaintext = dec.open_seq(seq, aad, &mut buf).unwrap();
+        assert_eq!(plaintext, pt);
     }
 
     /// This tests the AEAD in QUIC in combination with the HKDF code.
