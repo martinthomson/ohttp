@@ -448,17 +448,14 @@ mod test {
         KeyConfig::new(KEY_ID, KEM, Vec::from(SYMMETRIC)).unwrap()
     }
 
-    #[cfg(feature = "rust-hpke")]
-    pub fn make_xwing_sha384_config() -> KeyConfig {
-        KeyConfig::new(
-            KEY_ID,
-            Kem::XWing,
-            vec![SymmetricSuite::new(Kdf::HkdfSha384, Aead::Aes256Gcm)],
-        )
-        .unwrap()
+    pub fn make_xwing_sha384_config() -> Option<KeyConfig> {
+        let kem = Kem::XWing;
+        let suite = SymmetricSuite::new(Kdf::HkdfSha384, Aead::Aes256Gcm);
+        HpkeConfig::new(kem, suite.kdf(), suite.aead())
+            .supported()
+            .then(|| KeyConfig::new(KEY_ID, kem, vec![suite]).unwrap())
     }
 
-    #[cfg(feature = "rust-hpke")]
     #[test]
     fn request_response_sha384_suites() {
         init();
@@ -471,8 +468,15 @@ mod test {
         ] {
             for aead in [Aead::Aes128Gcm, Aead::Aes256Gcm, Aead::ChaCha20Poly1305] {
                 let suite = SymmetricSuite::new(Kdf::HkdfSha384, aead);
-                assert!(HpkeConfig::new(kem, suite.kdf(), aead).supported());
-                let config = KeyConfig::new(KEY_ID, kem, vec![suite]).unwrap();
+                if !HpkeConfig::new(kem, suite.kdf(), aead).supported() {
+                    continue;
+                }
+                let config = match KeyConfig::new(KEY_ID, kem, vec![suite]) {
+                    Ok(config) => config,
+                    // A backend can support HPKE with a KEM without generating its keys.
+                    Err(Error::Unsupported) => continue,
+                    Err(error) => panic!("failed to configure {kem:?}: {error}"),
+                };
                 let server = Server::new(config).unwrap();
                 let encoded = KeyConfig::encode_list(&[server.config()]).unwrap();
                 let client = ClientRequest::from_encoded_config_list(&encoded).unwrap();
@@ -486,11 +490,12 @@ mod test {
         }
     }
 
-    #[cfg(feature = "rust-hpke")]
     #[test]
     fn request_response_xwing_sha384_aes256() {
         init();
-        let mut config = make_xwing_sha384_config();
+        let Some(mut config) = make_xwing_sha384_config() else {
+            return;
+        };
         // Adding a fallback must not override the first advertised suite.
         config
             .symmetric

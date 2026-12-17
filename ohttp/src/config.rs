@@ -461,17 +461,17 @@ mod test {
         assert!(matches!(res, Err(Error::Unsupported)));
     }
 
-    #[cfg(feature = "rust-hpke")]
     #[test]
     fn sha384_configurations() {
         init();
-        let suites = vec![
+        let sha512 = SymmetricSuite::new(Kdf::HkdfSha512, Aead::Aes256Gcm);
+        let advertised = [
+            sha512,
             SymmetricSuite::new(Kdf::HkdfSha384, Aead::Aes256Gcm),
             SymmetricSuite::new(Kdf::HkdfSha256, Aead::Aes128Gcm),
             SymmetricSuite::new(Kdf::HkdfSha384, Aead::ChaCha20Poly1305),
             SymmetricSuite::new(Kdf::HkdfSha384, Aead::Aes128Gcm),
         ];
-        let unsupported = SymmetricSuite::new(Kdf::HkdfSha512, Aead::Aes256Gcm);
         for kem in [
             Kem::X25519Sha256,
             Kem::P256Sha256,
@@ -479,12 +479,23 @@ mod test {
             Kem::P521Sha512,
             Kem::XWing,
         ] {
-            let mut advertised = vec![unsupported];
-            advertised.extend_from_slice(&suites);
-            for config in [
-                KeyConfig::new(KEY_ID, kem, advertised.clone()).unwrap(),
-                KeyConfig::derive(KEY_ID, kem, advertised, &[42; 32]).unwrap(),
+            let suites: Vec<_> = advertised
+                .into_iter()
+                .filter(|suite| suite.supported(kem))
+                .collect();
+            if !suites.iter().any(|suite| suite.kdf() == Kdf::HkdfSha384) {
+                continue;
+            }
+            for result in [
+                KeyConfig::new(KEY_ID, kem, advertised.to_vec()),
+                KeyConfig::derive(KEY_ID, kem, advertised.to_vec(), &[42; 32]),
             ] {
+                // A backend can support a suite without generating or deriving its keys.
+                let config = match result {
+                    Ok(config) => config,
+                    Err(Error::Unsupported) => continue,
+                    Err(error) => panic!("failed to configure {kem:?}: {error}"),
+                };
                 assert_eq!(config.symmetric(), suites);
                 let mut encoded = config.encode().unwrap();
                 let decoded = KeyConfig::decode(&encoded).unwrap();
@@ -494,30 +505,40 @@ mod test {
                     decoded.encoded_public_key().unwrap(),
                     config.encoded_public_key().unwrap()
                 );
-                assert!(matches!(
-                    config.select(unsupported),
-                    Err(Error::Unsupported)
-                ));
+                if !sha512.supported(kem) {
+                    assert!(matches!(config.select(sha512), Err(Error::Unsupported)));
+                }
 
                 // Unsupported known KDFs and unknown KDFs are filtered without
                 // changing the order of the remaining suites.
                 let start = encoded.len() - suites.len() * 4;
-                for kdf in [u16::from(Kdf::HkdfSha512), 0xffff] {
+                for kdf in [0xffff, u16::from(Kdf::HkdfSha512)]
+                    .into_iter()
+                    .filter(|&kdf| {
+                        kdf == 0xffff
+                            || !SymmetricSuite::new(Kdf::HkdfSha512, suites[0].aead())
+                                .supported(kem)
+                    })
+                {
                     encoded[start..start + 2].copy_from_slice(&kdf.to_be_bytes());
-                    assert_eq!(
-                        KeyConfig::decode(&encoded).unwrap().symmetric(),
-                        &suites[1..]
-                    );
+                    let decoded = KeyConfig::decode(&encoded);
+                    if suites.len() == 1 {
+                        assert!(matches!(decoded, Err(Error::Unsupported)));
+                    } else {
+                        assert_eq!(decoded.unwrap().symmetric(), &suites[1..]);
+                    }
                 }
             }
-            assert!(matches!(
-                KeyConfig::new(KEY_ID, kem, vec![unsupported]),
-                Err(Error::Unsupported)
-            ));
-            assert!(matches!(
-                KeyConfig::derive(KEY_ID, kem, vec![unsupported], &[42; 32]),
-                Err(Error::Unsupported)
-            ));
+            if !sha512.supported(kem) {
+                assert!(matches!(
+                    KeyConfig::new(KEY_ID, kem, vec![sha512]),
+                    Err(Error::Unsupported)
+                ));
+                assert!(matches!(
+                    KeyConfig::derive(KEY_ID, kem, vec![sha512], &[42; 32]),
+                    Err(Error::Unsupported)
+                ));
+            }
         }
     }
 

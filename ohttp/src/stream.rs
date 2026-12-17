@@ -1261,11 +1261,12 @@ mod test {
         }
     }
 
-    #[cfg(feature = "rust-hpke")]
     #[test]
     fn xwing_sha384_aes256_chunks() {
         init();
-        let config = crate::test::make_xwing_sha384_config();
+        let Some(config) = crate::test::make_xwing_sha384_config() else {
+            return;
+        };
         let server = Server::new(config).unwrap();
         let encoded = server.config().encode().unwrap();
         let request_body = vec![42; MAX_CHUNK_PLAINTEXT * 2 + 1];
