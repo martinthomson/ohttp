@@ -746,6 +746,26 @@ fn invalid_content_length() {
     }
 }
 
+/// A field line read from HTTP/1.1 is held to the same rules as one read
+/// from BHTTP, so an invalid name or value is rejected rather than copied.
+#[test]
+fn invalid_http_field() {
+    for msg in [
+        // Whitespace before the colon makes `transfer-encoding` framing here,
+        // but not at a hop that applies RFC 9112, Section 5.1.
+        &b"POST /x HTTP/1.1\r\nhost: a.example\r\ncontent-length: 0\r\n\
+           transfer-encoding : chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"[..],
+        b"GET /x HTTP/1.1\r\nhost: a.example\r\nname\t: v\r\n\r\n",
+        // A field name has to be a token.
+        b"GET /x HTTP/1.1\r\nhost: a.example\r\nbad name: v\r\n\r\n",
+        // A field value cannot carry NUL, including by way of obs-fold.
+        b"GET /x HTTP/1.1\r\nhost: a.example\r\nname: v\r\n \x00evil\r\n\r\n",
+    ] {
+        let err = Message::read_http(&mut Cursor::new(msg)).unwrap_err();
+        assert!(matches!(err, Error::InvalidField), "{err:?}");
+    }
+}
+
 /// If Content-Length overruns the input, stop before over-allocating.
 #[test]
 fn oversized_content_length() {
