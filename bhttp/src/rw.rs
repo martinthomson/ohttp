@@ -5,7 +5,6 @@ use crate::{
     err::{Error, Res},
 };
 
-#[allow(clippy::cast_possible_truncation)]
 pub(crate) fn write_uint<const N: usize>(v: impl Into<u64>, w: &mut impl io::Write) -> Res<()> {
     let v = v.into().to_be_bytes();
     assert!((1..=std::mem::size_of::<u64>()).contains(&N));

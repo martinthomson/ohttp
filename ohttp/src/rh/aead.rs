@@ -93,7 +93,6 @@ pub struct Aead {
 }
 
 impl Aead {
-    #[allow(clippy::unnecessary_wraps)]
     pub fn new(
         mode: Mode,
         algorithm: AeadId,
@@ -110,7 +109,7 @@ impl Aead {
     }
 
     #[cfg(test)]
-    #[allow(clippy::unnecessary_wraps)]
+    #[expect(clippy::unnecessary_wraps)]
     fn import_key(_alg: AeadId, k: &[u8]) -> Res<SymKey> {
         Ok(SymKey::from(k))
     }
@@ -186,7 +185,7 @@ mod test {
         pt: &[u8],
         ct: &[u8],
     ) {
-        init();
+        init().unwrap();
         let k = Aead::import_key(algorithm, key).unwrap();
 
         let mut enc = Aead::new(Mode::Encrypt, algorithm, &k, *nonce).unwrap();
@@ -315,7 +314,7 @@ mod test {
         const KEY: &[u8] = &[0; 16];
         const NONCE: [u8; NONCE_LEN] = [0; NONCE_LEN];
 
-        init();
+        init().unwrap();
         let k = Aead::import_key(ALG, KEY).unwrap();
 
         let mut e = Aead::new(Mode::Encrypt, ALG, &k, NONCE).unwrap();

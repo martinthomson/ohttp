@@ -121,7 +121,7 @@ mod test {
         pt: &[u8],
         ct: &[u8],
     ) {
-        init();
+        init().unwrap();
         let k = NssAead::import_key(AeadAlgorithms::from(algorithm), key).unwrap();
 
         let mut enc = Aead::new(Mode::Encrypt, algorithm, &k, *nonce).unwrap();
@@ -142,7 +142,7 @@ mod test {
         pt: &[u8],
         ct: &[u8],
     ) {
-        let k = NssAead::import_key(AeadAlgorithms::try_from(algorithm).unwrap(), key).unwrap();
+        let k = NssAead::import_key(AeadAlgorithms::from(algorithm), key).unwrap();
         let mut dec = Aead::new(Mode::Decrypt, algorithm, &k, *nonce).unwrap();
         let mut buf = ct.to_vec();
         let plaintext = if seq == 0 {
@@ -254,7 +254,7 @@ mod test {
         const KEY: &[u8] = &[0; 16];
         const NONCE: [u8; NONCE_LEN] = [0; NONCE_LEN];
 
-        init();
+        init().unwrap();
         let k = nss_rs::aead::Aead::import_key(AeadAlgorithms::from(ALG), KEY).unwrap();
 
         let mut e = Aead::new(Mode::Encrypt, ALG, &k, NONCE).unwrap();

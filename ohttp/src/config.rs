@@ -46,7 +46,6 @@ impl SymmetricSuite {
 /// The key configuration of a server.  This can be used by both client and server.
 /// An important invariant of this structure is that it does not include
 /// any combination of KEM, KDF, and AEAD that is not supported.
-#[allow(clippy::module_name_repetitions)]
 #[derive(Debug, Clone)]
 pub struct KeyConfig {
     pub(crate) key_id: KeyId,
@@ -132,7 +131,7 @@ impl KeyConfig {
     /// If none of the symmetric suites are supported,
     /// if key derivation fails,
     /// or if the crypto backend does not support key derivation.
-    #[allow(unused)]
+    #[expect(unused)]
     pub fn derive(
         key_id: u8,
         kem: Kem,
@@ -300,7 +299,7 @@ impl KeyConfig {
         }
     }
 
-    #[allow(clippy::similar_names)] // for kem_id and key_id
+    #[expect(clippy::similar_names)] // for kem_id and key_id
     pub(crate) fn decode_hpke_config(&self, r: &mut Cursor<&[u8]>) -> Res<HpkeConfig> {
         let key_id = r.read_u8()?;
         if key_id != self.key_id() {
@@ -343,7 +342,7 @@ mod test {
     #[test]
     fn encode_decode_config_list() {
         const COUNT: usize = 3;
-        init();
+        init().unwrap();
 
         let mut configs = Vec::with_capacity(COUNT);
         configs.resize_with(COUNT, || {
@@ -369,6 +368,7 @@ mod test {
 
     #[test]
     fn empty_config_list() {
+        init().unwrap();
         let list = KeyConfig::decode_list(&[]).unwrap();
         assert!(list.is_empty());
 
@@ -382,7 +382,7 @@ mod test {
 
     #[test]
     fn bad_config_list_length() {
-        init();
+        init().unwrap();
 
         // A one byte length for a config.
         let res = KeyConfig::decode_list(&[0]);
@@ -391,7 +391,7 @@ mod test {
 
     #[test]
     fn decode_bad_config() {
-        init();
+        init().unwrap();
 
         let mut x25519 = KeyConfig::new(KEY_ID, KEM, Vec::from(SYMMETRIC))
             .unwrap()
@@ -423,7 +423,7 @@ mod test {
     /// A decoded configuration isn't much larger than its encoding, so nor is a decoded list.
     #[test]
     fn key_config_size() {
-        init();
+        init().unwrap();
 
         let config = KeyConfig::new(KEY_ID, KEM, Vec::from(SYMMETRIC)).unwrap();
         let encoded = config.encode().unwrap();
@@ -433,7 +433,7 @@ mod test {
     /// Truncate the KDF+AEAD list badly.
     #[test]
     fn truncate_kdf_aead_list() {
-        init();
+        init().unwrap();
 
         let mut x25519 = KeyConfig::new(KEY_ID, KEM, Vec::from(SYMMETRIC))
             .unwrap()
@@ -447,14 +447,14 @@ mod test {
 
     #[test]
     fn new_no_supported_suites() {
-        init();
+        init().unwrap();
         let res = KeyConfig::new(KEY_ID, KEM, Vec::new());
         assert!(matches!(res, Err(Error::Unsupported)));
     }
 
     #[test]
     fn derive_no_supported_suites() {
-        init();
+        init().unwrap();
         let res = KeyConfig::derive(KEY_ID, KEM, Vec::new(), &[0; 32]);
         assert!(matches!(res, Err(Error::Unsupported)));
     }
@@ -464,7 +464,7 @@ mod test {
     /// Reserved (0x0000) suites are never supported.
     #[test]
     fn decode_no_supported_suites() {
-        init();
+        init().unwrap();
 
         let mut x25519 = KeyConfig::new(KEY_ID, KEM, Vec::from(SYMMETRIC))
             .unwrap()
@@ -490,7 +490,7 @@ mod test {
     /// Suites with unknown identifiers are skipped.
     #[test]
     fn decode_unknown_suite() {
-        init();
+        init().unwrap();
 
         let x25519 = KeyConfig::new(KEY_ID, KEM, Vec::from(SYMMETRIC))
             .unwrap()

@@ -98,7 +98,6 @@ pub struct HpkeR {
 }
 
 impl HpkeR {
-    #[expect(clippy::similar_names, reason = "pk and sk are OK")]
     pub fn new(
         config: Config,
         pk_r: &PublicKey,

@@ -24,6 +24,13 @@ impl KeyData for PublicKey {
 impl KeyData for PrivateKey {
     const NAME: &'static str = "PrivateKey";
     fn key_data(&self) -> Res<Vec<u8>> {
+        Ok(self.key_data()?)
+    }
+}
+
+impl KeyData for SymKey {
+    const NAME: &'static str = "SymKey";
+    fn key_data(&self) -> Res<Vec<u8>> {
         Ok(self.key_data()?.to_vec())
     }
 }

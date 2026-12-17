@@ -6,7 +6,7 @@ use bhttp::{Message, Mode};
 use ohttp::{ClientRequest, init};
 
 fn main() {
-    init();
+    init().unwrap();
     env_logger::try_init().unwrap();
 
     let mut input = io::stdin().lock();

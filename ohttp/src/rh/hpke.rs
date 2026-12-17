@@ -25,7 +25,6 @@ use crate::{
 /// `{ <ohttp Kem id>, <rust-hpke Kem type>, <enum variant> }`.
 macro_rules! hpke_kems {
     { $( { $kem_id:path, $kem:path, $variant:ident } ),* $(,)? } => {
-        #[allow(clippy::large_enum_variant)]
         #[derive(Clone)]
         pub enum PublicKey {
             $( $variant(Box<<$kem as KemTrait>::PublicKey>), )*
@@ -73,7 +72,6 @@ macro_rules! hpke_kems {
         }
 
         /// Generate a key pair for the identified KEM.
-        #[allow(clippy::unnecessary_wraps)]
         pub fn generate_key_pair(kem: Kem) -> Res<(PrivateKey, PublicKey)> {
             let (sk, pk) = match kem {
                 $(
@@ -87,7 +85,6 @@ macro_rules! hpke_kems {
             Ok((sk, pk))
         }
 
-        #[allow(clippy::unnecessary_wraps)]
         pub fn derive_key_pair(kem: Kem, ikm: &[u8]) -> Res<(PrivateKey, PublicKey)> {
             let (sk, pk) = match kem {
                 $(
@@ -227,7 +224,6 @@ macro_rules! hpke_contexts {
 
         impl HpkeR {
             /// Create a new context that uses the KEM mode for receiving.
-            #[allow(clippy::similar_names)]
             pub fn new(
                 config: Config,
                 _pk_r: &PublicKey,
@@ -318,7 +314,7 @@ impl Deref for HpkeS {
     }
 }
 
-#[allow(clippy::module_name_repetitions)]
+#[expect(clippy::module_name_repetitions)]
 pub struct HpkeR {
     context: ReceiverContext,
     config: Config,
@@ -368,14 +364,13 @@ mod test {
     const AAD: &[u8] = b"aad";
     const PT: &[u8] = b"message";
 
-    #[allow(clippy::similar_names)] // for sk_x and pk_x
     #[test]
     fn make() {
-        init();
+        init().unwrap();
         let cfg = Config::default();
         let (sk_r, pk_r) = generate_key_pair(cfg.kem()).unwrap();
         let hpke_s = HpkeS::new(cfg, &pk_r, INFO).unwrap();
-        let _hpke_r = HpkeR::new(cfg, &pk_r, &sk_r, &hpke_s.enc().unwrap(), INFO).unwrap();
+        let _hpke_r = HpkeR::new(cfg, &pk_r, &sk_r, hpke_s.enc().unwrap(), INFO).unwrap();
     }
 
     /// A `PrivateKey` only points to the key, so moving one doesn't copy the key.
@@ -384,10 +379,9 @@ mod test {
         assert!(std::mem::size_of::<PrivateKey>() <= 2 * std::mem::size_of::<usize>());
     }
 
-    #[allow(clippy::similar_names)] // for sk_x and pk_x
     fn seal_open(aead: Aead, kem: Kem) {
         // Setup
-        init();
+        init().unwrap();
         let cfg = Config::new(kem, crate::hpke::Kdf::HkdfSha256, aead);
         assert!(cfg.supported());
         let (sk_r, pk_r) = generate_key_pair(cfg.kem()).unwrap();

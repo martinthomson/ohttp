@@ -69,7 +69,7 @@ impl Args {
 #[tokio::main]
 async fn main() -> Res<()> {
     let args = Args::from_args();
-    ::ohttp::init();
+    ::ohttp::init().unwrap();
     env_logger::try_init().unwrap();
 
     let request = if let Some(infile) = &args.input {

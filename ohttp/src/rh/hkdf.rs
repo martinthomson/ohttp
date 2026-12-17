@@ -28,12 +28,12 @@ impl Hkdf {
     }
 
     #[cfg(test)]
-    #[allow(clippy::unnecessary_wraps)]
+    #[expect(clippy::unnecessary_wraps)]
     pub fn import_ikm(ikm: &[u8]) -> Res<SymKey> {
         Ok(SymKey::from(ikm))
     }
 
-    #[allow(clippy::unnecessary_wraps)]
+    #[expect(clippy::unnecessary_wraps)]
     pub fn extract(self, salt: &[u8], ikm: &SymKey) -> Res<SymKey> {
         let prk = match self {
             Self::Sha256 => {
@@ -103,7 +103,7 @@ mod test {
         expected_prk: &[u8],
         expected_okm: &[u8],
     ) {
-        init();
+        init().unwrap();
         let hkdf = Hkdf::new(Kdf::HkdfSha256);
         let k_ikm = Hkdf::import_ikm(ikm).unwrap();
         let prk = hkdf.extract(salt, &k_ikm).unwrap();

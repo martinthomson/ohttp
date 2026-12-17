@@ -12,7 +12,6 @@ use crate::{Error, Res};
 
 /// A reader for a varint-length-prefixed buffer.
 #[pin_project::pin_project(project = ReadVecProj)]
-#[allow(clippy::module_name_repetitions)]
 pub enum ReadVec<S> {
     // Invariant: This Option is always Some.
     ReadLen {
@@ -101,7 +100,6 @@ impl<S: AsyncRead + Unpin> Future for ReadVec<S> {
     }
 }
 
-#[allow(clippy::module_name_repetitions)]
 pub fn read_vec<S>(src: S) -> ReadVec<S> {
     ReadVec::ReadLen {
         src: Some(read_varint(src)),

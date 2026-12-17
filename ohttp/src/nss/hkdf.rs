@@ -1,5 +1,7 @@
+use log::trace;
+
 use crate::{
-    SymKey,
+    Hex, SymKey,
     err::Res,
     hpke::{Kdf, KeyMechanism},
 };
@@ -33,17 +35,38 @@ impl Hkdf {
     }
 
     pub fn extract(self, salt: &[u8], ikm: &SymKey) -> Res<SymKey> {
-        Ok(self.0.extract(salt, ikm)?)
+        let prk = self.0.extract(salt, ikm)?;
+        // Use `Hex` for keys: `nss_rs::SymKey`'s `Debug` prints key material.
+        trace!(
+            "HKDF extract: salt={salt} ikm={ikm:?} prk={prk:?}",
+            salt = Hex(salt),
+            ikm = Hex(ikm),
+            prk = Hex(&prk),
+        );
+        Ok(prk)
     }
 
     pub fn expand_key(self, prk: &SymKey, info: &[u8], key_mech: KeyMechanism) -> Res<SymKey> {
-        Ok(self
+        let okm = self
             .0
-            .expand_key(prk, info, nss_rs::hkdf::KeyMechanism::from(key_mech))?)
+            .expand_key(prk, info, nss_rs::hkdf::KeyMechanism::from(key_mech))?;
+        trace!(
+            "HKDF expand_key: prk={prk:?} info={info} okm={okm:?}",
+            prk = Hex(prk),
+            info = Hex(info),
+            okm = Hex(&okm),
+        );
+        Ok(okm)
     }
 
     pub fn expand_data(self, prk: &SymKey, info: &[u8], len: usize) -> Res<Vec<u8>> {
-        Ok(self.0.expand_data(prk, info, len)?)
+        let okm = self.0.expand_data(prk, info, len)?;
+        trace!(
+            "HKDF expand_data: prk={prk:?} info={info} len={len}",
+            prk = Hex(prk),
+            info = Hex(info),
+        );
+        Ok(okm)
     }
 }
 

@@ -32,7 +32,6 @@ const FINAL_CHUNK_AAD: &[u8] = b"final";
 /// AES-256-GCM and ChaCha20-Poly1305 have `Nk = 32`.
 const MAX_ENTROPY: usize = 32;
 
-#[allow(clippy::unnecessary_wraps)]
 fn ioerror<T, E>(e: E) -> Poll<IoResult<T>>
 where
     Error: From<E>,

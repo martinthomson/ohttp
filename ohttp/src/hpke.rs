@@ -112,7 +112,6 @@ impl Aead {
 
     /// The size of the tag for this AEAD.
     #[must_use]
-    #[allow(clippy::unused_self)] // This is only presently constant.
     pub fn n_t(self) -> usize {
         16
     }
@@ -137,6 +136,7 @@ pub trait Exporter {
     fn export(&self, info: &[u8], len: usize) -> crate::err::Res<crate::SymKey>;
 }
 
+#[derive(Clone, Copy)]
 pub enum KeyMechanism {
     Aead(Aead),
     Hkdf,

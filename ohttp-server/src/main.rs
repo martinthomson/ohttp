@@ -134,7 +134,6 @@ fn write_target_reply(request: &[u8], mode: Mode) -> Result<Vec<u8>, bhttp::Erro
     Ok(response)
 }
 
-#[allow(clippy::unused_async)]
 async fn serve(
     body: warp::hyper::body::Bytes,
     ohttp: Arc<GatewayKeys>,
@@ -226,7 +225,7 @@ async fn tls_connections(
 #[tokio::main]
 async fn main() -> Res<()> {
     let args = Args::from_args();
-    ::ohttp::init();
+    ::ohttp::init().unwrap();
     env_logger::try_init().unwrap();
 
     let servers = args.servers()?;
@@ -250,7 +249,7 @@ mod tests {
 
     #[test]
     fn kem_options() {
-        ohttp::init();
+        ohttp::init().unwrap();
         let default = Args::from_iter_safe(["ohttp-server"]).unwrap();
         assert_eq!(default.kems, [Kem::X25519Sha256]);
         assert!(matches!(default.mode(), Mode::KnownLength));
@@ -282,7 +281,7 @@ mod tests {
             ("--kem=p521", Kem::P521Sha512),
         ];
 
-        ohttp::init();
+        ohttp::init().unwrap();
         let supported: Vec<_> = OPTIONS
             .into_iter()
             .filter_map(|(_, kem)| match new_server(0, kem) {

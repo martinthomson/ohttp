@@ -67,9 +67,17 @@ const INFO_NONCE: &[u8] = b"nonce";
 /// The type of a key identifier.
 pub type KeyId = u8;
 
-pub fn init() {
+/// Initialize the crate.
+///
+/// This is only necessary with the "nss" feature.
+///
+/// # Errors
+///
+/// Generally if NSS fails, which is hard to recover from.
+pub fn init() -> Res<()> {
     #[cfg(feature = "nss")]
-    nss::init().expect("nss initialization error");
+    nss::init()?;
+    Ok(())
 }
 
 /// Construct the info parameter we use to initialize an `HpkeS` instance.
@@ -434,7 +442,7 @@ mod test {
     pub fn init() {
         static LOGGER: Once = Once::new();
 
-        crate::init();
+        crate::init().unwrap();
         LOGGER.call_once(|| {
             let logger = TestLogger(env_logger::Logger::from_default_env());
             log::set_logger(Box::leak(Box::new(logger))).unwrap();
