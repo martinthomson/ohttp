@@ -509,17 +509,17 @@ mod test {
                     assert!(matches!(config.select(sha512), Err(Error::Unsupported)));
                 }
 
-                // Unsupported known KDFs and unknown KDFs are filtered without
-                // changing the order of the remaining suites.
+                // Always test the reserved KDF, and test SHA-512 when unsupported.
+                let mut unsupported_kdfs = vec![0u16];
+                let first_sha512 = SymmetricSuite::new(Kdf::HkdfSha512, suites[0].aead());
+                // Support depends on the KEM, AEAD, and backend and may change.
+                // Only expect the decoder to filter SHA-512 when it is unsupported.
+                if !first_sha512.supported(kem) {
+                    unsupported_kdfs.push(u16::from(Kdf::HkdfSha512));
+                }
+
                 let start = encoded.len() - suites.len() * 4;
-                for kdf in [0xffff, u16::from(Kdf::HkdfSha512)]
-                    .into_iter()
-                    .filter(|&kdf| {
-                        kdf == 0xffff
-                            || !SymmetricSuite::new(Kdf::HkdfSha512, suites[0].aead())
-                                .supported(kem)
-                    })
-                {
+                for kdf in unsupported_kdfs {
                     encoded[start..start + 2].copy_from_slice(&kdf.to_be_bytes());
                     let decoded = KeyConfig::decode(&encoded);
                     if suites.len() == 1 {
