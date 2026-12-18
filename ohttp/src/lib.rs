@@ -448,6 +448,91 @@ mod test {
         KeyConfig::new(KEY_ID, KEM, Vec::from(SYMMETRIC)).unwrap()
     }
 
+    pub fn make_xwing_sha384_config() -> Option<KeyConfig> {
+        let kem = Kem::XWing;
+        let suite = SymmetricSuite::new(Kdf::HkdfSha384, Aead::Aes256Gcm);
+        HpkeConfig::new(kem, suite.kdf(), suite.aead())
+            .supported()
+            .then(|| KeyConfig::new(KEY_ID, kem, vec![suite]).unwrap())
+    }
+
+    #[test]
+    fn request_response_sha384_suites() {
+        init();
+        for kem in [
+            Kem::X25519Sha256,
+            Kem::P256Sha256,
+            Kem::P384Sha384,
+            Kem::P521Sha512,
+            Kem::XWing,
+        ] {
+            for aead in [Aead::Aes128Gcm, Aead::Aes256Gcm, Aead::ChaCha20Poly1305] {
+                let suite = SymmetricSuite::new(Kdf::HkdfSha384, aead);
+                if !HpkeConfig::new(kem, suite.kdf(), aead).supported() {
+                    continue;
+                }
+                let config = match KeyConfig::new(KEY_ID, kem, vec![suite]) {
+                    Ok(config) => config,
+                    // A backend can support HPKE with a KEM without generating its keys.
+                    Err(Error::Unsupported) => continue,
+                    Err(error) => panic!("failed to configure {kem:?}: {error}"),
+                };
+                let server = Server::new(config).unwrap();
+                let encoded = KeyConfig::encode_list(&[server.config()]).unwrap();
+                let client = ClientRequest::from_encoded_config_list(&encoded).unwrap();
+                let (request, response) = client.encapsulate(REQUEST).unwrap();
+                assert_eq!(&request[3..5], &u16::from(Kdf::HkdfSha384).to_be_bytes());
+                let (plaintext, server_response) = server.decapsulate(&request).unwrap();
+                assert_eq!(plaintext, REQUEST);
+                let ciphertext = server_response.encapsulate(RESPONSE).unwrap();
+                assert_eq!(response.decapsulate(&ciphertext).unwrap(), RESPONSE);
+            }
+        }
+    }
+
+    #[test]
+    fn request_response_xwing_sha384_aes256() {
+        init();
+        let Some(mut config) = make_xwing_sha384_config() else {
+            return;
+        };
+        // Adding a fallback must not override the first advertised suite.
+        config
+            .symmetric
+            .push(SymmetricSuite::new(Kdf::HkdfSha256, Aead::Aes128Gcm));
+        let server = Server::new(config).unwrap();
+        let client =
+            ClientRequest::from_encoded_config(&server.config().encode().unwrap()).unwrap();
+        let (mut request, response) = client.encapsulate(REQUEST).unwrap();
+        assert_eq!(
+            &request[..crate::REQUEST_HEADER_LEN],
+            &[KEY_ID, 0x64, 0x7a, 0, 2, 0, 2]
+        );
+        let (plaintext, server_response) = server.decapsulate(&request).unwrap();
+        assert_eq!(plaintext, REQUEST);
+        let ciphertext = server_response.encapsulate(RESPONSE).unwrap();
+        assert_eq!(response.decapsulate(&ciphertext).unwrap(), RESPONSE);
+
+        *request.last_mut().unwrap() ^= 1;
+        assert!(server.decapsulate(&request).is_err());
+        *request.last_mut().unwrap() ^= 1;
+        let client =
+            ClientRequest::from_encoded_config(&server.config().encode().unwrap()).unwrap();
+        let (other_request, response) = client.encapsulate(REQUEST).unwrap();
+        let (_, other_server_response) = server.decapsulate(&other_request).unwrap();
+        let mut ciphertext = other_server_response.encapsulate(RESPONSE).unwrap();
+        *ciphertext.last_mut().unwrap() ^= 1;
+        assert!(response.decapsulate(&ciphertext).is_err());
+
+        // A recognized SHA-384 suite still needs to have been advertised.
+        let mut restricted = server.config().clone();
+        restricted.symmetric = vec![SymmetricSuite::new(Kdf::HkdfSha256, Aead::Aes128Gcm)];
+        assert!(matches!(
+            Server::new(restricted).unwrap().decapsulate(&request),
+            Err(Error::Unsupported)
+        ));
+    }
+
     #[test]
     fn request_response_kdf() {
         init();

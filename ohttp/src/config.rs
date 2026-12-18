@@ -461,6 +461,87 @@ mod test {
         assert!(matches!(res, Err(Error::Unsupported)));
     }
 
+    #[test]
+    fn sha384_configurations() {
+        init();
+        let sha512 = SymmetricSuite::new(Kdf::HkdfSha512, Aead::Aes256Gcm);
+        let advertised = [
+            sha512,
+            SymmetricSuite::new(Kdf::HkdfSha384, Aead::Aes256Gcm),
+            SymmetricSuite::new(Kdf::HkdfSha256, Aead::Aes128Gcm),
+            SymmetricSuite::new(Kdf::HkdfSha384, Aead::ChaCha20Poly1305),
+            SymmetricSuite::new(Kdf::HkdfSha384, Aead::Aes128Gcm),
+        ];
+        for kem in [
+            Kem::X25519Sha256,
+            Kem::P256Sha256,
+            Kem::P384Sha384,
+            Kem::P521Sha512,
+            Kem::XWing,
+        ] {
+            let suites: Vec<_> = advertised
+                .into_iter()
+                .filter(|suite| suite.supported(kem))
+                .collect();
+            if !suites.iter().any(|suite| suite.kdf() == Kdf::HkdfSha384) {
+                continue;
+            }
+            for result in [
+                KeyConfig::new(KEY_ID, kem, advertised.to_vec()),
+                KeyConfig::derive(KEY_ID, kem, advertised.to_vec(), &[42; 32]),
+            ] {
+                // A backend can support a suite without generating or deriving its keys.
+                let config = match result {
+                    Ok(config) => config,
+                    Err(Error::Unsupported) => continue,
+                    Err(error) => panic!("failed to configure {kem:?}: {error}"),
+                };
+                assert_eq!(config.symmetric(), suites);
+                let mut encoded = config.encode().unwrap();
+                let decoded = KeyConfig::decode(&encoded).unwrap();
+                assert_eq!(decoded.kem(), kem);
+                assert_eq!(decoded.symmetric(), suites);
+                assert_eq!(
+                    decoded.encoded_public_key().unwrap(),
+                    config.encoded_public_key().unwrap()
+                );
+                if !sha512.supported(kem) {
+                    assert!(matches!(config.select(sha512), Err(Error::Unsupported)));
+                }
+
+                // Always test the reserved KDF, and test SHA-512 when unsupported.
+                let mut unsupported_kdfs = vec![0u16];
+                let first_sha512 = SymmetricSuite::new(Kdf::HkdfSha512, suites[0].aead());
+                // Support depends on the KEM, AEAD, and backend and may change.
+                // Only expect the decoder to filter SHA-512 when it is unsupported.
+                if !first_sha512.supported(kem) {
+                    unsupported_kdfs.push(u16::from(Kdf::HkdfSha512));
+                }
+
+                let start = encoded.len() - suites.len() * 4;
+                for kdf in unsupported_kdfs {
+                    encoded[start..start + 2].copy_from_slice(&kdf.to_be_bytes());
+                    let decoded = KeyConfig::decode(&encoded);
+                    if suites.len() == 1 {
+                        assert!(matches!(decoded, Err(Error::Unsupported)));
+                    } else {
+                        assert_eq!(decoded.unwrap().symmetric(), &suites[1..]);
+                    }
+                }
+            }
+            if !sha512.supported(kem) {
+                assert!(matches!(
+                    KeyConfig::new(KEY_ID, kem, vec![sha512]),
+                    Err(Error::Unsupported)
+                ));
+                assert!(matches!(
+                    KeyConfig::derive(KEY_ID, kem, vec![sha512], &[42; 32]),
+                    Err(Error::Unsupported)
+                ));
+            }
+        }
+    }
+
     /// A configuration with no supported symmetric suites is rejected,
     /// and dropped from a list.
     /// Reserved (0x0000) suites are never supported.

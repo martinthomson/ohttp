@@ -1261,6 +1261,78 @@ mod test {
         }
     }
 
+    #[test]
+    fn xwing_sha384_aes256_chunks() {
+        init();
+        let Some(config) = crate::test::make_xwing_sha384_config() else {
+            return;
+        };
+        let server = Server::new(config).unwrap();
+        let encoded = server.config().encode().unwrap();
+        let request_body = vec![42; MAX_CHUNK_PLAINTEXT * 2 + 1];
+        let response_body = vec![24; MAX_CHUNK_PLAINTEXT * 2 + 1];
+
+        let client = ClientRequest::from_encoded_config(&encoded).unwrap();
+        let mut request = client.encapsulate_stream(Vec::new()).unwrap();
+        request.write_all(&request_body).sync_resolve().unwrap();
+        request.close().sync_resolve().unwrap();
+        let ciphertext = request.writer.dst.clone();
+        let mut server_request = server.clone().decapsulate_stream(&ciphertext[..]);
+        let mut plaintext = Vec::new();
+        server_request
+            .read_to_end(&mut plaintext)
+            .sync_resolve()
+            .unwrap();
+        assert_eq!(plaintext, request_body);
+
+        let mut response = server_request.response(Vec::new()).unwrap();
+        response.write_all(&response_body).sync_resolve().unwrap();
+        response.close().sync_resolve().unwrap();
+        let response_ciphertext = response.writer.dst;
+        let mut client_response = request.response(&response_ciphertext[..]).unwrap();
+        plaintext.clear();
+        client_response
+            .read_to_end(&mut plaintext)
+            .sync_resolve()
+            .unwrap();
+        assert_eq!(plaintext, response_body);
+
+        // Check both authentication failures and missing final chunks.
+        for truncate in [false, true] {
+            let mut damaged = ciphertext.clone();
+            if truncate {
+                damaged.pop();
+            } else {
+                *damaged.last_mut().unwrap() ^= 1;
+            }
+            plaintext.clear();
+            assert!(
+                server
+                    .clone()
+                    .decapsulate_stream(&damaged[..])
+                    .read_to_end(&mut plaintext)
+                    .sync_resolve()
+                    .is_err()
+            );
+
+            let mut damaged = response_ciphertext.clone();
+            if truncate {
+                damaged.pop();
+            } else {
+                *damaged.last_mut().unwrap() ^= 1;
+            }
+            plaintext.clear();
+            assert!(
+                request
+                    .response(&damaged[..])
+                    .unwrap()
+                    .read_to_end(&mut plaintext)
+                    .sync_resolve()
+                    .is_err()
+            );
+        }
+    }
+
     /// Writing an empty buffer does not produce a chunk.
     #[test]
     fn empty_write() {
