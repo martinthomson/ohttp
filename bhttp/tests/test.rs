@@ -788,3 +788,25 @@ fn oversized_chunk() {
     let e = Message::read_http(&mut Cursor::new(RESPONSE)).unwrap_err();
     assert!(matches!(e, Error::Truncated));
 }
+
+/// A field line that holds only whitespace is an obs-fold, not the end of the
+/// field section, so the field lines after it are not read as content.
+#[test]
+fn whitespace_field_section_end() {
+    for msg in [
+        // A second request hidden behind the whitespace line.
+        &b"POST /x HTTP/1.1\r\nhost: a.example\r\ncontent-length: 0\r\n \r\n\
+           POST /y HTTP/1.1\r\nhost: a.example\r\ncontent-length: 5\r\n\r\nhello"[..],
+        // The same in a trailer section.
+        b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n\
+          0\r\nt: v\r\n\t\r\nu: v\r\n\r\n",
+    ] {
+        let err = Message::read_http(&mut Cursor::new(msg)).unwrap_err();
+        assert!(matches!(err, Error::InvalidField), "{err:?}");
+    }
+
+    // With no field line to fold onto, the line is still not a terminator.
+    const FIRST: &[u8] = b"GET /x HTTP/1.1\r\n \r\nhost: a.example\r\n\r\n";
+    let err = Message::read_http(&mut Cursor::new(FIRST)).unwrap_err();
+    assert!(matches!(err, Error::ObsFold), "{err:?}");
+}

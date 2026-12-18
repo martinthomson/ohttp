@@ -414,7 +414,9 @@ impl FieldSection {
         let mut fields = Vec::new();
         loop {
             let line = read_line(r)?;
-            if trim_ows(&line).is_empty() {
+            // Only an empty line ends a field section.  A line that holds
+            // only whitespace is an obs-fold; see RFC 9112, Section 5.2.
+            if line.is_empty() {
                 return Ok(Self(fields));
             }
             Self::parse_line(&mut fields, line)?;
