@@ -68,8 +68,7 @@ let server = Server::new(config)?;
 ```
 
 This example requires the `rust-hpke` and `server` features, which are enabled
-by default. NSS capabilities are backend-dependent; X-Wing is not supported
-by the NSS backend.
+by default. NSS capabilities are backend-dependent.
 
 The selected KDF controls the HPKE key schedule and OHTTP response key
 derivation; it does not change the KEM's internal algorithms. Existing defaults
