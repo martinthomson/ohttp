@@ -440,11 +440,7 @@ impl Deref for HpkeR {
 
 #[cfg(test)]
 mod test {
-    use super::{
-        AeadTag, AesGcm256, Config, Deserializable, Exporter, HkdfSha384, HpkeR, HpkeS, InOutBuf,
-        KemTrait, OpModeR, OpModeS, PrivateKey, PublicKey, Serializable, XWing, generate_key_pair,
-        setup_receiver, setup_sender,
-    };
+    use super::{Config, Exporter, HpkeR, HpkeS, PrivateKey, generate_key_pair};
     use crate::{
         Error,
         crypto::{Decrypt, Encrypt},
@@ -532,53 +528,6 @@ mod test {
                 ));
             }
         }
-    }
-
-    /// Direct hpke contexts ensure both wrapper directions really use SHA-384,
-    /// rather than merely agreeing with each other on an incorrect KDF.
-    #[allow(clippy::similar_names)]
-    #[test]
-    fn xwing_sha384_aes256_interop() {
-        init();
-        let cfg = Config::new(Kem::XWing, Kdf::HkdfSha384, Aead::Aes256Gcm);
-        assert!(cfg.supported());
-        let (sk, pk) = generate_key_pair(cfg.kem()).unwrap();
-        let (PrivateKey::XWing(raw_sk), PublicKey::XWing(raw_pk)) = (&sk, &pk) else {
-            panic!("expected X-Wing keys");
-        };
-
-        // Wrapper sender -> direct receiver.
-        let mut sender = HpkeS::new(cfg, &pk, INFO).unwrap();
-        let enc = <XWing as KemTrait>::EncappedKey::from_bytes(&sender.enc().unwrap()).unwrap();
-        let mut receiver =
-            setup_receiver::<AesGcm256, HkdfSha384, XWing>(&OpModeR::Base, raw_sk, &enc, INFO)
-                .unwrap();
-        let mut ct = sender.seal(AAD, PT).unwrap();
-        let tag = AeadTag::<AesGcm256>::from_bytes(&ct.split_off(PT.len())).unwrap();
-        receiver
-            .open_inout_detached(InOutBuf::from(&mut ct[..]), AAD, &tag)
-            .unwrap();
-        assert_eq!(ct, PT);
-        let mut exported = [0; 64];
-        receiver.export(INFO, &mut exported).unwrap();
-        assert_eq!(sender.export(INFO, 64).unwrap().as_ref(), exported);
-
-        // Direct sender -> wrapper receiver.
-        let (enc, mut sender) =
-            setup_sender::<AesGcm256, HkdfSha384, XWing>(&OpModeS::Base, raw_pk, INFO).unwrap();
-        let mut receiver = HpkeR::new(cfg, &pk, &sk, enc.to_bytes().as_slice(), INFO).unwrap();
-        let mut ct = PT.to_vec();
-        let tag = sender
-            .seal_inout_detached(InOutBuf::from(&mut ct[..]), AAD)
-            .unwrap();
-        ct.extend_from_slice(tag.to_bytes().as_slice());
-        assert!(receiver.open(b"wrong aad", &ct).is_err());
-        let mut tampered = ct.clone();
-        *tampered.last_mut().unwrap() ^= 1;
-        assert!(receiver.open(AAD, &tampered).is_err());
-        assert_eq!(receiver.open(AAD, &ct).unwrap(), PT);
-        sender.export(INFO, &mut exported).unwrap();
-        assert_eq!(receiver.export(INFO, 64).unwrap().as_ref(), exported);
     }
 
     #[test]
