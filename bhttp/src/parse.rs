@@ -68,6 +68,7 @@ pub fn downcase(n: &mut [u8]) {
     }
 }
 
+#[cfg(feature = "http")]
 pub fn index_of(v: u8, line: &[u8]) -> Option<usize> {
     for (i, x) in line.iter().enumerate() {
         if *x == v {
