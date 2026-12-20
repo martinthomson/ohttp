@@ -20,9 +20,11 @@ pub mod stream;
 
 pub use err::Error;
 use err::Res;
-use parse::{COLON, COMMA, index_of, trim_ows};
+use parse::{COLON, COMMA, trim_ows};
 #[cfg(feature = "http")]
-use parse::{CR, SEMICOLON, SLASH, SP, downcase, is_ows, read_bytes, read_line, split_at};
+use parse::{
+    CR, SEMICOLON, SLASH, SP, downcase, index_of, is_ows, read_bytes, read_line, split_at,
+};
 use rw::{read_varint, read_vec, write_len, write_varint, write_vec};
 
 use crate::parse::{is_valid_name, is_valid_value};
@@ -341,11 +343,8 @@ impl FieldSection {
         // Look at the last symbol in the last Transfer-Encoding field.
         // This is very primitive decoding; structured field this is not.
         if let Some(te) = self.get_all(TRANSFER_ENCODING).last() {
-            let mut slc = te;
-            while let Some(i) = index_of(COMMA, slc) {
-                slc = trim_ows(&slc[i + 1..]);
-            }
-            slc.eq_ignore_ascii_case(CHUNKED)
+            let coding = te.rsplit(|&c| c == COMMA).next().map_or(te, trim_ows);
+            coding.eq_ignore_ascii_case(CHUNKED)
         } else {
             false
         }

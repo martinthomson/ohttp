@@ -78,28 +78,6 @@ fn chunked_read() {
     drop(Message::read_http(&mut Cursor::new(CHUNKED_HTTP)).unwrap());
 }
 
-/// Transfer coding names are case-insensitive (RFC 9110, Section 7.6.1) and
-/// repeated fields combine in order (RFC 9110, Section 5.3), so the chunked
-/// coding is the final coding in each of these.
-#[test]
-fn final_transfer_coding() {
-    for te in [
-        "transfer-encoding: Chunked\r\n",
-        "transfer-encoding: CHUNKED\r\n",
-        "transfer-encoding: camel, Chunked\r\n",
-        "transfer-encoding: camel\r\ntransfer-encoding: chunked\r\n",
-    ] {
-        let msg = format!("HTTP/1.1 200 OK\r\n{te}\r\n5\r\nhello\r\n0\r\n\r\n");
-        let m = Message::read_http(&mut Cursor::new(msg.as_bytes())).unwrap();
-        assert_eq!(m.content(), b"hello", "{te}");
-    }
-
-    // Here the chunked coding is not the final coding, so it does not frame the content.
-    const RAW: &[u8] = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked, camel\r\n\r\nraw";
-    let m = Message::read_http(&mut Cursor::new(RAW)).unwrap();
-    assert_eq!(m.content(), b"raw");
-}
-
 #[test]
 fn chunked_read_known() {
     drop(Message::read_bhttp(&mut Cursor::new(CHUNKED_KNOWN)).unwrap());
@@ -809,4 +787,26 @@ fn oversized_chunk() {
 
     let e = Message::read_http(&mut Cursor::new(RESPONSE)).unwrap_err();
     assert!(matches!(e, Error::Truncated));
+}
+
+/// Transfer coding names are case-insensitive (RFC 9110, Section 7.6.1) and
+/// repeated fields combine in order (RFC 9110, Section 5.3), so the chunked
+/// coding is the final coding in each of these.
+#[test]
+fn final_transfer_coding() {
+    for te in [
+        "transfer-encoding: Chunked\r\n",
+        "transfer-encoding: CHUNKED\r\n",
+        "transfer-encoding: camel, Chunked\r\n",
+        "transfer-encoding: camel\r\ntransfer-encoding: chunked\r\n",
+    ] {
+        let msg = format!("HTTP/1.1 200 OK\r\n{te}\r\n5\r\nhello\r\n0\r\n\r\n");
+        let m = Message::read_http(&mut Cursor::new(msg.as_bytes())).unwrap();
+        assert_eq!(m.content(), b"hello", "{te}");
+    }
+
+    // Here the chunked coding is not the final coding, so it does not frame the content.
+    const RAW: &[u8] = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked, camel\r\n\r\nraw";
+    let m = Message::read_http(&mut Cursor::new(RAW)).unwrap();
+    assert_eq!(m.content(), b"raw");
 }
