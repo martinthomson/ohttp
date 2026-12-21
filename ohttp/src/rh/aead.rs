@@ -1,6 +1,6 @@
 use std::convert::TryFrom;
 
-use ::aead::{Aead as _, Key, KeyInit, Nonce, Payload};
+use ::aead::{Aead as _, Key, KeyInit, Payload};
 use ::aes_gcm::{Aes128Gcm, Aes256Gcm};
 use ::chacha20poly1305::ChaCha20Poly1305;
 
@@ -13,9 +13,9 @@ use crate::{
 
 /// All the nonces are the same length.  Exploit that.
 pub const NONCE_LEN: usize = 12;
-const COUNTER_LEN: usize = 8;
 
 type SequenceNumber = u64;
+type Nonce = ::aead::Nonce<Aes128Gcm>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -32,25 +32,20 @@ enum AeadEngine {
 // Dispatch functions; this just shows how janky that this sort of abstraction can be.
 // If this grows too much, this is fairly clearly responsive to using a macro.
 impl AeadEngine {
-    fn encrypt(&mut self, nonce: &[u8], pt: Payload) -> Res<Vec<u8>> {
-        let tag = match self {
-            Self::Aes128Gcm(e) => e.encrypt(&Nonce::<Aes128Gcm>::try_from(nonce)?, pt)?,
-            Self::Aes256Gcm(e) => e.encrypt(&Nonce::<Aes256Gcm>::try_from(nonce)?, pt)?,
-            Self::ChaCha20Poly1305(e) => {
-                e.encrypt(&Nonce::<ChaCha20Poly1305>::try_from(nonce)?, pt)?
-            }
-        };
-        Ok(tag)
+    fn encrypt(&self, nonce: &Nonce, pt: Payload) -> ::aead::Result<Vec<u8>> {
+        match self {
+            Self::Aes128Gcm(e) => e.encrypt(nonce, pt),
+            Self::Aes256Gcm(e) => e.encrypt(nonce, pt),
+            Self::ChaCha20Poly1305(e) => e.encrypt(nonce, pt),
+        }
     }
-    fn decrypt(&mut self, nonce: &[u8], pt: Payload) -> Res<Vec<u8>> {
-        let tag = match self {
-            Self::Aes128Gcm(e) => e.decrypt(&Nonce::<Aes128Gcm>::try_from(nonce)?, pt)?,
-            Self::Aes256Gcm(e) => e.decrypt(&Nonce::<Aes256Gcm>::try_from(nonce)?, pt)?,
-            Self::ChaCha20Poly1305(e) => {
-                e.decrypt(&Nonce::<ChaCha20Poly1305>::try_from(nonce)?, pt)?
-            }
-        };
-        Ok(tag)
+
+    fn decrypt(&self, nonce: &Nonce, ct: Payload) -> ::aead::Result<Vec<u8>> {
+        match self {
+            Self::Aes128Gcm(e) => e.decrypt(nonce, ct),
+            Self::Aes256Gcm(e) => e.decrypt(nonce, ct),
+            Self::ChaCha20Poly1305(e) => e.decrypt(nonce, ct),
+        }
     }
 }
 
@@ -102,10 +97,10 @@ impl Aead {
         Ok(SymKey::from(k))
     }
 
-    fn nonce(&self, seq: SequenceNumber) -> Vec<u8> {
-        let mut nonce = Vec::from(self.nonce_base);
-        for (i, n) in nonce.iter_mut().rev().take(COUNTER_LEN).enumerate() {
-            *n ^= u8::try_from((seq >> (8 * i)) & 0xff).unwrap();
+    fn nonce(&self, seq: SequenceNumber) -> Nonce {
+        let mut nonce = Nonce::from(self.nonce_base);
+        for (byte, sequence) in nonce.iter_mut().rev().zip(seq.to_le_bytes()) {
+            *byte ^= sequence;
         }
         nonce
     }
@@ -135,11 +130,9 @@ impl Decrypt for Aead {
 impl Encrypt for Aead {
     fn seal(&mut self, aad: &[u8], pt: &[u8]) -> Res<Vec<u8>> {
         assert_eq!(self.mode, Mode::Encrypt);
-        // A copy for the nonce generator to write into.  But we don't use the value.
         let nonce = self.nonce(self.seq);
         self.seq = next_sequence(self.seq)?;
-        let ct = self.engine.encrypt(&nonce, Payload { msg: pt, aad })?;
-        Ok(ct)
+        Ok(self.engine.encrypt(&nonce, Payload { msg: pt, aad })?)
     }
 
     fn alg(&self) -> AeadId {
