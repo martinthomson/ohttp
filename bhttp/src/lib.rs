@@ -1181,17 +1181,20 @@ impl Message {
         self.header.control.write_http(w)?;
 
         self.write_host(w)?;
-        let chunked = !self.trailer.is_empty();
+        let no_body = self
+            .header
+            .control
+            .status()
+            .is_some_and(StatusCode::has_no_body);
+        let chunked = !no_body && !self.trailer.is_empty();
         if chunked {
             w.write_all(b"transfer-encoding: chunked\r\n")?;
-        } else if !self.content.is_empty() {
+        } else if !no_body && !self.content.is_empty() {
             write!(w, "content-length: {}\r\n", self.content.len())?;
         }
         self.header.write_http_safe(w)?;
 
-        if let ControlData::Response(status) = self.header.control
-            && status.has_no_body()
-        {
+        if no_body {
             return Ok(());
         }
 
