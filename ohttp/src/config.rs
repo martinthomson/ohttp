@@ -329,8 +329,9 @@ impl AsRef<Self> for KeyConfig {
 mod test {
     use std::iter::zip;
 
+    use super::{HpkeConfig, generate_key_pair};
     use crate::{
-        Error, KeyConfig, KeyId, SymmetricSuite,
+        Error, KeyConfig, KeyData, KeyId, SymmetricSuite,
         hpke::{Aead, Kdf, Kem},
         init,
     };
@@ -445,6 +446,42 @@ mod test {
         assert_eq!(usize::from(x25519[36]), SYMMETRIC.len() * 4);
         x25519[36] = 1;
         assert!(matches!(KeyConfig::decode(&x25519), Err(Error::Format)));
+    }
+
+    /// For every KEM that the active backend supports,
+    /// key generation must succeed and produce a public key of the right size.
+    #[test]
+    fn keygen_supported_kems() {
+        init();
+        let all_kems = [
+            Kem::X25519Sha256,
+            Kem::P256Sha256,
+            Kem::P384Sha384,
+            Kem::P521Sha512,
+            Kem::XWing,
+        ];
+        // This forces a compile error if a KEM is added without updating the list above.
+        for kem in all_kems {
+            match kem {
+                Kem::X25519Sha256
+                | Kem::P256Sha256
+                | Kem::P384Sha384
+                | Kem::P521Sha512
+                | Kem::XWing => {}
+            }
+        }
+
+        let mut any_supported = false;
+        for kem in all_kems {
+            if !HpkeConfig::new(kem, Kdf::HkdfSha256, Aead::Aes128Gcm).supported() {
+                continue;
+            }
+            any_supported = true;
+            let (_sk, pk) = generate_key_pair(kem)
+                .unwrap_or_else(|e| panic!("keygen failed for supported KEM {kem:?}: {e:?}"));
+            assert_eq!(pk.key_data().unwrap().len(), kem.n_pk(), "{kem:?}");
+        }
+        assert!(any_supported);
     }
 
     #[test]
