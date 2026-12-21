@@ -7,7 +7,7 @@ This work is undergoing active revision in the IETF and so are these
 implementations.  Use at your own risk.
 
 This crate uses either [hpke](https://github.com/rozbb/rust-hpke) or
-[NSS](https://firefox-source-docs.mozilla.org/security/nss/index.html) for
+[NSS](Chttps://source.firefox.dev/docs/security/nss/index.html) for
 cryptographic primitives.
 
 
