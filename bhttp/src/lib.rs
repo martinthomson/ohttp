@@ -413,7 +413,7 @@ impl FieldSection {
         let mut fields = Vec::new();
         loop {
             let line = read_line(r)?;
-            if trim_ows(&line).is_empty() {
+            if line.is_empty() {
                 return Ok(Self(fields));
             }
             Self::parse_line(&mut fields, line)?;
