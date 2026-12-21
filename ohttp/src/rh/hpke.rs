@@ -7,7 +7,7 @@ use log::trace;
 use rust_hpke::{
     Deserializable, OpModeR, OpModeS, Serializable,
     aead::{AeadCtxR, AeadCtxS, AeadTag, AesGcm128, AesGcm256, ChaCha20Poly1305},
-    kdf::HkdfSha256,
+    kdf::{HkdfSha256, HkdfSha384},
     kem::{Kem as KemTrait, X25519HkdfSha256, XWing},
     setup_receiver, setup_sender,
 };
@@ -46,17 +46,6 @@ impl Config {
 
     pub(crate) fn ciphertext_len(self, plaintext_len: usize) -> Res<usize> {
         self.aead.ciphertext_len(plaintext_len)
-    }
-
-    pub fn supported(self) -> bool {
-        matches!(
-            self.kem,
-            Kem::X25519Sha256 | Kem::P256Sha256 | Kem::P384Sha384 | Kem::P521Sha512 | Kem::XWing
-        ) && self.kdf == Kdf::HkdfSha256
-            && matches!(
-                self.aead,
-                Aead::Aes128Gcm | Aead::Aes256Gcm | Aead::ChaCha20Poly1305
-            )
     }
 }
 
@@ -175,21 +164,33 @@ impl std::fmt::Debug for PrivateKey {
 }
 
 /// Generate the flat `SenderContext`/`ReceiverContext` enums (one variant per
-/// supported KEM×AEAD combination; the KDF is always `HkdfSha256`), their
-/// seal/open/export operations, and the `HpkeS::new`/`HpkeR::new` dispatch, all
-/// from a single list.  Each row is
-/// `{ <variant>, <ohttp Kem id>, <rust-hpke Kem type>, <ohttp Aead id>, <rust-hpke Aead type>, <PublicKey variant>, <PrivateKey variant> }`.
+/// supported KEM×KDF×AEAD combination), their seal/open/export operations,
+/// `Config::supported`, and the `HpkeS::new`/`HpkeR::new` dispatch, all from a
+/// single list. Each row is
+/// `{ <variant>, <ohttp Kem id>, <rust-hpke Kem type>, <ohttp Kdf id>, <rust-hpke Kdf type>, <ohttp Aead id>, <rust-hpke Aead type>, <PublicKey variant>, <PrivateKey variant> }`.
 macro_rules! hpke_contexts {
     {
         $( {
             $variant:ident,
             $kem_id:path, $kem:path,
+            $kdf_id:path, $kdf:path,
             $aead_id:path, $aead:path,
             $pk:path, $sk:path $(,)?
         } ),* $(,)?
     } => {
+        impl Config {
+            // Each alternative is generated from one complete suite.
+            #[allow(clippy::unnested_or_patterns)]
+            pub fn supported(self) -> bool {
+                matches!(
+                    (self.kem, self.kdf, self.aead),
+                    $( ($kem_id, $kdf_id, $aead_id) )|*
+                )
+            }
+        }
+
         enum SenderContext {
-            $( $variant(Box<AeadCtxS<$aead, HkdfSha256, $kem>>), )*
+            $( $variant(Box<AeadCtxS<$aead, $kdf, $kem>>), )*
         }
 
         impl SenderContext {
@@ -223,11 +224,11 @@ macro_rules! hpke_contexts {
                 let (context, enc) = match (config, pk_r) {
                     $(
                         (
-                            Config { kem: $kem_id, kdf: Kdf::HkdfSha256, aead: $aead_id },
+                            Config { kem: $kem_id, kdf: $kdf_id, aead: $aead_id },
                             $pk(pk_r),
                         ) => {
                             let (enc, context) =
-                                setup_sender::<$aead, HkdfSha256, $kem>(&OpModeS::Base, pk_r, info)?;
+                                setup_sender::<$aead, $kdf, $kem>(&OpModeS::Base, pk_r, info)?;
                             (
                                 SenderContext::$variant(Box::new(context)),
                                 Vec::from(enc.to_bytes().as_slice()),
@@ -245,7 +246,7 @@ macro_rules! hpke_contexts {
         }
 
         enum ReceiverContext {
-            $( $variant(Box<AeadCtxR<$aead, HkdfSha256, $kem>>), )*
+            $( $variant(Box<AeadCtxR<$aead, $kdf, $kem>>), )*
         }
 
         impl ReceiverContext {
@@ -292,11 +293,11 @@ macro_rules! hpke_contexts {
                 let context = match (config, sk_r) {
                     $(
                         (
-                            Config { kem: $kem_id, kdf: Kdf::HkdfSha256, aead: $aead_id },
+                            Config { kem: $kem_id, kdf: $kdf_id, aead: $aead_id },
                             $sk(sk_r),
                         ) => {
                             let enc = <$kem as KemTrait>::EncappedKey::from_bytes(enc)?;
-                            let context = setup_receiver::<$aead, HkdfSha256, $kem>(
+                            let context = setup_receiver::<$aead, $kdf, $kem>(
                                 &OpModeR::Base,
                                 sk_r,
                                 &enc,
@@ -314,21 +315,36 @@ macro_rules! hpke_contexts {
 }
 
 hpke_contexts! {
-    { X25519Aes128, Kem::X25519Sha256, X25519HkdfSha256, Aead::Aes128Gcm, AesGcm128, PublicKey::X25519, PrivateKey::X25519 },
-    { X25519Aes256, Kem::X25519Sha256, X25519HkdfSha256, Aead::Aes256Gcm, AesGcm256, PublicKey::X25519, PrivateKey::X25519 },
-    { X25519ChaCha, Kem::X25519Sha256, X25519HkdfSha256, Aead::ChaCha20Poly1305, ChaCha20Poly1305, PublicKey::X25519, PrivateKey::X25519 },
-    { P256Aes128, Kem::P256Sha256, DhP256HkdfSha256, Aead::Aes128Gcm, AesGcm128, PublicKey::P256, PrivateKey::P256 },
-    { P256Aes256, Kem::P256Sha256, DhP256HkdfSha256, Aead::Aes256Gcm, AesGcm256, PublicKey::P256, PrivateKey::P256 },
-    { P256ChaCha, Kem::P256Sha256, DhP256HkdfSha256, Aead::ChaCha20Poly1305, ChaCha20Poly1305, PublicKey::P256, PrivateKey::P256 },
-    { P384Aes128, Kem::P384Sha384, DhP384HkdfSha384, Aead::Aes128Gcm, AesGcm128, PublicKey::P384, PrivateKey::P384 },
-    { P384Aes256, Kem::P384Sha384, DhP384HkdfSha384, Aead::Aes256Gcm, AesGcm256, PublicKey::P384, PrivateKey::P384 },
-    { P384ChaCha, Kem::P384Sha384, DhP384HkdfSha384, Aead::ChaCha20Poly1305, ChaCha20Poly1305, PublicKey::P384, PrivateKey::P384 },
-    { P521Aes128, Kem::P521Sha512, DhP521HkdfSha512, Aead::Aes128Gcm, AesGcm128, PublicKey::P521, PrivateKey::P521 },
-    { P521Aes256, Kem::P521Sha512, DhP521HkdfSha512, Aead::Aes256Gcm, AesGcm256, PublicKey::P521, PrivateKey::P521 },
-    { P521ChaCha, Kem::P521Sha512, DhP521HkdfSha512, Aead::ChaCha20Poly1305, ChaCha20Poly1305, PublicKey::P521, PrivateKey::P521 },
-    { XWingAes128, Kem::XWing, XWing, Aead::Aes128Gcm, AesGcm128, PublicKey::XWing, PrivateKey::XWing },
-    { XWingAes256, Kem::XWing, XWing, Aead::Aes256Gcm, AesGcm256, PublicKey::XWing, PrivateKey::XWing },
-    { XWingChaCha, Kem::XWing, XWing, Aead::ChaCha20Poly1305, ChaCha20Poly1305, PublicKey::XWing, PrivateKey::XWing },
+    { X25519Sha256Aes128, Kem::X25519Sha256, X25519HkdfSha256, Kdf::HkdfSha256, HkdfSha256, Aead::Aes128Gcm, AesGcm128, PublicKey::X25519, PrivateKey::X25519 },
+    { X25519Sha256Aes256, Kem::X25519Sha256, X25519HkdfSha256, Kdf::HkdfSha256, HkdfSha256, Aead::Aes256Gcm, AesGcm256, PublicKey::X25519, PrivateKey::X25519 },
+    { X25519Sha256ChaCha, Kem::X25519Sha256, X25519HkdfSha256, Kdf::HkdfSha256, HkdfSha256, Aead::ChaCha20Poly1305, ChaCha20Poly1305, PublicKey::X25519, PrivateKey::X25519 },
+    { P256Sha256Aes128, Kem::P256Sha256, DhP256HkdfSha256, Kdf::HkdfSha256, HkdfSha256, Aead::Aes128Gcm, AesGcm128, PublicKey::P256, PrivateKey::P256 },
+    { P256Sha256Aes256, Kem::P256Sha256, DhP256HkdfSha256, Kdf::HkdfSha256, HkdfSha256, Aead::Aes256Gcm, AesGcm256, PublicKey::P256, PrivateKey::P256 },
+    { P256Sha256ChaCha, Kem::P256Sha256, DhP256HkdfSha256, Kdf::HkdfSha256, HkdfSha256, Aead::ChaCha20Poly1305, ChaCha20Poly1305, PublicKey::P256, PrivateKey::P256 },
+    { P384Sha256Aes128, Kem::P384Sha384, DhP384HkdfSha384, Kdf::HkdfSha256, HkdfSha256, Aead::Aes128Gcm, AesGcm128, PublicKey::P384, PrivateKey::P384 },
+    { P384Sha256Aes256, Kem::P384Sha384, DhP384HkdfSha384, Kdf::HkdfSha256, HkdfSha256, Aead::Aes256Gcm, AesGcm256, PublicKey::P384, PrivateKey::P384 },
+    { P384Sha256ChaCha, Kem::P384Sha384, DhP384HkdfSha384, Kdf::HkdfSha256, HkdfSha256, Aead::ChaCha20Poly1305, ChaCha20Poly1305, PublicKey::P384, PrivateKey::P384 },
+    { P521Sha256Aes128, Kem::P521Sha512, DhP521HkdfSha512, Kdf::HkdfSha256, HkdfSha256, Aead::Aes128Gcm, AesGcm128, PublicKey::P521, PrivateKey::P521 },
+    { P521Sha256Aes256, Kem::P521Sha512, DhP521HkdfSha512, Kdf::HkdfSha256, HkdfSha256, Aead::Aes256Gcm, AesGcm256, PublicKey::P521, PrivateKey::P521 },
+    { P521Sha256ChaCha, Kem::P521Sha512, DhP521HkdfSha512, Kdf::HkdfSha256, HkdfSha256, Aead::ChaCha20Poly1305, ChaCha20Poly1305, PublicKey::P521, PrivateKey::P521 },
+    { XWingSha256Aes128, Kem::XWing, XWing, Kdf::HkdfSha256, HkdfSha256, Aead::Aes128Gcm, AesGcm128, PublicKey::XWing, PrivateKey::XWing },
+    { XWingSha256Aes256, Kem::XWing, XWing, Kdf::HkdfSha256, HkdfSha256, Aead::Aes256Gcm, AesGcm256, PublicKey::XWing, PrivateKey::XWing },
+    { XWingSha256ChaCha, Kem::XWing, XWing, Kdf::HkdfSha256, HkdfSha256, Aead::ChaCha20Poly1305, ChaCha20Poly1305, PublicKey::XWing, PrivateKey::XWing },
+    { X25519Sha384Aes128, Kem::X25519Sha256, X25519HkdfSha256, Kdf::HkdfSha384, HkdfSha384, Aead::Aes128Gcm, AesGcm128, PublicKey::X25519, PrivateKey::X25519 },
+    { X25519Sha384Aes256, Kem::X25519Sha256, X25519HkdfSha256, Kdf::HkdfSha384, HkdfSha384, Aead::Aes256Gcm, AesGcm256, PublicKey::X25519, PrivateKey::X25519 },
+    { X25519Sha384ChaCha, Kem::X25519Sha256, X25519HkdfSha256, Kdf::HkdfSha384, HkdfSha384, Aead::ChaCha20Poly1305, ChaCha20Poly1305, PublicKey::X25519, PrivateKey::X25519 },
+    { P256Sha384Aes128, Kem::P256Sha256, DhP256HkdfSha256, Kdf::HkdfSha384, HkdfSha384, Aead::Aes128Gcm, AesGcm128, PublicKey::P256, PrivateKey::P256 },
+    { P256Sha384Aes256, Kem::P256Sha256, DhP256HkdfSha256, Kdf::HkdfSha384, HkdfSha384, Aead::Aes256Gcm, AesGcm256, PublicKey::P256, PrivateKey::P256 },
+    { P256Sha384ChaCha, Kem::P256Sha256, DhP256HkdfSha256, Kdf::HkdfSha384, HkdfSha384, Aead::ChaCha20Poly1305, ChaCha20Poly1305, PublicKey::P256, PrivateKey::P256 },
+    { P384Sha384Aes128, Kem::P384Sha384, DhP384HkdfSha384, Kdf::HkdfSha384, HkdfSha384, Aead::Aes128Gcm, AesGcm128, PublicKey::P384, PrivateKey::P384 },
+    { P384Sha384Aes256, Kem::P384Sha384, DhP384HkdfSha384, Kdf::HkdfSha384, HkdfSha384, Aead::Aes256Gcm, AesGcm256, PublicKey::P384, PrivateKey::P384 },
+    { P384Sha384ChaCha, Kem::P384Sha384, DhP384HkdfSha384, Kdf::HkdfSha384, HkdfSha384, Aead::ChaCha20Poly1305, ChaCha20Poly1305, PublicKey::P384, PrivateKey::P384 },
+    { P521Sha384Aes128, Kem::P521Sha512, DhP521HkdfSha512, Kdf::HkdfSha384, HkdfSha384, Aead::Aes128Gcm, AesGcm128, PublicKey::P521, PrivateKey::P521 },
+    { P521Sha384Aes256, Kem::P521Sha512, DhP521HkdfSha512, Kdf::HkdfSha384, HkdfSha384, Aead::Aes256Gcm, AesGcm256, PublicKey::P521, PrivateKey::P521 },
+    { P521Sha384ChaCha, Kem::P521Sha512, DhP521HkdfSha512, Kdf::HkdfSha384, HkdfSha384, Aead::ChaCha20Poly1305, ChaCha20Poly1305, PublicKey::P521, PrivateKey::P521 },
+    { XWingSha384Aes128, Kem::XWing, XWing, Kdf::HkdfSha384, HkdfSha384, Aead::Aes128Gcm, AesGcm128, PublicKey::XWing, PrivateKey::XWing },
+    { XWingSha384Aes256, Kem::XWing, XWing, Kdf::HkdfSha384, HkdfSha384, Aead::Aes256Gcm, AesGcm256, PublicKey::XWing, PrivateKey::XWing },
+    { XWingSha384ChaCha, Kem::XWing, XWing, Kdf::HkdfSha384, HkdfSha384, Aead::ChaCha20Poly1305, ChaCha20Poly1305, PublicKey::XWing, PrivateKey::XWing },
 }
 
 pub trait Exporter {
@@ -424,10 +440,11 @@ impl Deref for HpkeR {
 
 #[cfg(test)]
 mod test {
-    use super::{Config, HpkeR, HpkeS, PrivateKey, generate_key_pair};
+    use super::{Config, Exporter, HpkeR, HpkeS, PrivateKey, generate_key_pair};
     use crate::{
+        Error,
         crypto::{Decrypt, Encrypt},
-        hpke::{Aead, Kem},
+        hpke::{Aead, Kdf, Kem},
         init,
     };
 
@@ -453,25 +470,64 @@ mod test {
 
     #[allow(clippy::similar_names)] // for sk_x and pk_x
     fn seal_open(aead: Aead, kem: Kem) {
-        // Setup
         init();
-        let cfg = Config {
-            kem,
-            aead,
-            ..Config::default()
-        };
-        assert!(cfg.supported());
-        let (sk_r, pk_r) = generate_key_pair(cfg.kem()).unwrap();
+        let (sk_r, pk_r) = generate_key_pair(kem).unwrap();
+        for kdf in [Kdf::HkdfSha256, Kdf::HkdfSha384] {
+            let cfg = Config::new(kem, kdf, aead);
+            assert!(cfg.supported());
 
-        // Send
-        let mut hpke_s = HpkeS::new(cfg, &pk_r, INFO).unwrap();
-        let enc = hpke_s.enc().unwrap();
-        let ct = hpke_s.seal(AAD, PT).unwrap();
+            let mut hpke_s = HpkeS::new(cfg, &pk_r, INFO).unwrap();
+            let enc = hpke_s.enc().unwrap();
+            let ct = hpke_s.seal(AAD, PT).unwrap();
+            let mut hpke_r = HpkeR::new(cfg, &pk_r, &sk_r, &enc, INFO).unwrap();
+            assert_eq!(hpke_r.open(AAD, &ct).unwrap(), PT);
+            assert_eq!(
+                hpke_s.export(INFO, 64).unwrap().as_ref(),
+                hpke_r.export(INFO, 64).unwrap().as_ref()
+            );
 
-        // Receive
-        let mut hpke_r = HpkeR::new(cfg, &pk_r, &sk_r, &enc, INFO).unwrap();
-        let pt = hpke_r.open(AAD, &ct).unwrap();
-        assert_eq!(&pt[..], PT);
+            // A failed open must not consume the sequence number.
+            let mut hpke_r = HpkeR::new(cfg, &pk_r, &sk_r, &enc, INFO).unwrap();
+            assert!(hpke_r.open(b"wrong aad", &ct).is_err());
+            let mut tampered = ct.clone();
+            *tampered.last_mut().unwrap() ^= 1;
+            assert!(hpke_r.open(AAD, &tampered).is_err());
+            assert_eq!(hpke_r.open(AAD, &ct).unwrap(), PT);
+        }
+    }
+
+    #[test]
+    fn sha512_unsupported() {
+        init();
+        for kem in [
+            Kem::X25519Sha256,
+            Kem::P256Sha256,
+            Kem::P384Sha384,
+            Kem::P521Sha512,
+            Kem::XWing,
+        ] {
+            let (sk, pk) = generate_key_pair(kem).unwrap();
+            let enc = HpkeS::new(
+                Config::new(kem, Kdf::HkdfSha256, Aead::Aes128Gcm),
+                &pk,
+                INFO,
+            )
+            .unwrap()
+            .enc()
+            .unwrap();
+            for aead in [Aead::Aes128Gcm, Aead::Aes256Gcm, Aead::ChaCha20Poly1305] {
+                let cfg = Config::new(kem, Kdf::HkdfSha512, aead);
+                assert!(!cfg.supported());
+                assert!(matches!(
+                    HpkeS::new(cfg, &pk, INFO),
+                    Err(Error::InvalidKeyType)
+                ));
+                assert!(matches!(
+                    HpkeR::new(cfg, &pk, &sk, &enc, INFO),
+                    Err(Error::InvalidKeyType)
+                ));
+            }
+        }
     }
 
     #[test]
