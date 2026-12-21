@@ -8,7 +8,7 @@ use std::{
 };
 
 use bhttp::{Message, Mode, StatusCode};
-use futures_util::stream::{Stream, StreamExt};
+use futures_util::Stream;
 use ohttp::{
     KeyConfig, Server as OhttpServer, SymmetricSuite,
     hpke::{Aead, Kdf, Kem},
@@ -20,6 +20,8 @@ use tokio::net::TcpListener;
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_stream::wrappers::TcpListenerStream;
 use warp::Filter;
+
+mod tls;
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 type GatewayKeys = Vec<OhttpServer>;
@@ -194,33 +196,7 @@ async fn tls_connections(
     let tls_config = Arc::new(load_tls_config(&args.certificate, &args.key)?);
     let acceptor = TlsAcceptor::from(tls_config);
     let listener = TcpListener::bind(args.address).await?;
-    Ok(TcpListenerStream::new(listener).filter_map(move |conn| {
-        let acceptor = acceptor.clone();
-        async move {
-            match conn {
-                Ok(stream) => match acceptor.accept(stream).await {
-                    Ok(tls) => Some(Ok(tls)),
-                    Err(e) => {
-                        eprintln!("TLS handshake failed: {e}");
-                        None
-                    }
-                },
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::ConnectionAborted
-                            | std::io::ErrorKind::ConnectionRefused
-                            | std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    tokio::task::yield_now().await;
-                    None
-                }
-                Err(error) => Some(Err(error)),
-            }
-        }
-    }))
+    Ok(tls::handshakes(TcpListenerStream::new(listener), acceptor))
 }
 
 #[tokio::main]
