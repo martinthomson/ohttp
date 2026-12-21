@@ -354,6 +354,33 @@ mod tests {
         assert_eq!(reply.content(), expected);
     }
 
+    #[test]
+    fn concurrent_replies_share_one_key() {
+        ohttp::init();
+        let servers = &[new_server(0, Kem::X25519Sha256).unwrap()];
+        let config = servers[0].config().encode().unwrap();
+        let mode = Mode::KnownLength;
+        let start = &std::sync::Barrier::new(2);
+        let [first, second] = ["one", "two"].map(|path| {
+            let http = format!("GET /{path} HTTP/1.1\r\nHost: example.com\r\n\r\n");
+            let message = Message::read_http(&mut Cursor::new(http)).unwrap();
+            let mut wire = Vec::new();
+            message.write_bhttp(mode, &mut wire).unwrap();
+            let client = ClientRequest::from_encoded_config(&config).unwrap();
+            let (request, response) = client.encapsulate(&wire).unwrap();
+            move || {
+                start.wait();
+                let reply = super::generate_reply(servers, &request, mode).unwrap();
+                let clear = response.decapsulate(&reply).unwrap();
+                assert_echo_reply(clear, mode, &message);
+            }
+        });
+        std::thread::scope(|scope| {
+            scope.spawn(first);
+            second();
+        });
+    }
+
     #[tokio::test]
     async fn gateway_rejects_bad_requests() {
         ohttp::init();
