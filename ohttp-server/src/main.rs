@@ -116,25 +116,36 @@ fn generate_reply(servers: &[OhttpServer], enc_request: &[u8], mode: Mode) -> Re
         .get(id)
         .ok_or(ohttp::Error::KeyId)?
         .decapsulate(enc_request)?;
-    Ok(server_response.encapsulate(&write_target_reply(&request, mode)?)?)
+    Ok(server_response.encapsulate(&write_target_reply(request, mode)?)?)
 }
 
-fn write_target_reply(request: &[u8], mode: Mode) -> Result<Vec<u8>, bhttp::Error> {
-    let bin_request = Message::read_bhttp(&mut Cursor::new(request))?;
+fn write_target_reply(request: Vec<u8>, mode: Mode) -> Result<Vec<u8>, bhttp::Error> {
+    let mut reader = Cursor::new(request);
+    let bin_request = Message::read_bhttp(&mut reader)?;
     if !bin_request.control().is_request() {
         return Err(bhttp::Error::ExpectedRequest);
     }
 
-    let mut bin_response = Message::response(StatusCode::OK);
-    bin_response.write_content(b"Received:\r\n---8<---\r\n");
-    let mut tmp = Vec::new();
-    bin_request.write_http(&mut tmp)?;
-    bin_response.write_content(&tmp);
-    bin_response.write_content(b"--->8---\r\n");
+    // Trailing BHTTP padding does not appear in the HTTP echo.
+    let capacity = usize::try_from(reader.position()).unwrap() + 128;
+    let mut content = reader.into_inner();
+    content.clear();
+    if content.capacity() < capacity {
+        drop(content);
+        content = Vec::with_capacity(capacity);
+    }
+    content.extend_from_slice(b"Received:\r\n---8<---\r\n");
+    bin_request.write_http(&mut content)?;
+    content.extend_from_slice(b"--->8---\r\n");
+    drop(bin_request);
 
-    let mut response = Vec::new();
-    bin_response.write_bhttp(mode, &mut response)?;
-    Ok(response)
+    let mut response = Message::response(StatusCode::OK);
+    // This response needs at most 14 bytes of BHTTP framing.
+    // OHTTP sealing uses a separate buffer.
+    let mut wire = Vec::with_capacity(content.len() + 16);
+    response.set_content(content);
+    response.write_bhttp(mode, &mut wire)?;
+    Ok(wire)
 }
 
 fn serve(body: &[u8], servers: &[OhttpServer], mode: Mode) -> Response {
@@ -418,13 +429,41 @@ mod tests {
     }
 
     #[test]
+    fn reply_preserves_echo_in_both_modes() {
+        for (size, trailers, padding) in [
+            (0, false, 0),
+            (0, true, 256),
+            (16 * 1024, true, 0),
+            (16 * 1024, false, 256),
+        ] {
+            let mut request =
+                Message::request(b"POST".into(), b"https".into(), vec![], b"/".into());
+            request.put_header(b"host", b"example.com");
+            request.write_content(vec![b'x'; size]);
+            if trailers {
+                request.put_trailer(b"checksum", b"test");
+            }
+            let modes = [Mode::KnownLength, Mode::IndeterminateLength];
+            for input in modes {
+                let mut wire = Vec::new();
+                request.write_bhttp(input, &mut wire).unwrap();
+                wire.resize(wire.len() + padding, 0);
+                for output in modes {
+                    let reply = super::write_target_reply(wire.clone(), output).unwrap();
+                    assert_echo_reply(reply, output, &request);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rejects_response_as_request() {
         let mut wire = Vec::new();
         super::Message::response(super::StatusCode::OK)
             .write_bhttp(super::Mode::KnownLength, &mut wire)
             .unwrap();
         assert!(matches!(
-            super::write_target_reply(&wire, super::Mode::KnownLength),
+            super::write_target_reply(wire, super::Mode::KnownLength),
             Err(bhttp::Error::ExpectedRequest)
         ));
     }
