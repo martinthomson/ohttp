@@ -19,10 +19,13 @@ use structopt::StructOpt;
 use tokio::net::TcpListener;
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_stream::wrappers::TcpListenerStream;
-use warp::Filter;
+use warp::{
+    Filter,
+    http::{HeaderValue, StatusCode as HttpStatus, header::CONTENT_TYPE},
+    reply::Response,
+};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
-type GatewayKeys = Vec<OhttpServer>;
 
 fn load_tls_config(cert_path: &Path, key_path: &Path) -> Res<ServerConfig> {
     let certs = CertificateDer::pem_file_iter(cert_path)?.collect::<Result<Vec<_>, _>>()?;
@@ -107,7 +110,7 @@ impl Args {
     }
 }
 
-fn generate_reply(servers: &GatewayKeys, enc_request: &[u8], mode: Mode) -> Res<Vec<u8>> {
+fn generate_reply(servers: &[OhttpServer], enc_request: &[u8], mode: Mode) -> Res<Vec<u8>> {
     let id = usize::from(*enc_request.first().ok_or(ohttp::Error::Truncated)?);
     let (request, server_response) = servers
         .get(id)
@@ -134,34 +137,28 @@ fn write_target_reply(request: &[u8], mode: Mode) -> Result<Vec<u8>, bhttp::Erro
     Ok(response)
 }
 
-#[allow(clippy::unused_async)]
-async fn serve(
-    body: warp::hyper::body::Bytes,
-    ohttp: Arc<GatewayKeys>,
-    mode: Mode,
-) -> Result<impl warp::Reply, std::convert::Infallible> {
-    match generate_reply(&ohttp, &body[..], mode) {
-        Ok(resp) => Ok(warp::http::Response::builder()
-            .header("Content-Type", "message/ohttp-res")
-            .body(resp)),
-        Err(e) => {
-            if let Ok(oe) = e.downcast::<::ohttp::Error>() {
-                Ok(warp::http::Response::builder()
-                    .status(422)
-                    .body(Vec::from(format!("Error: {oe:?}").as_bytes())))
-            } else {
-                Ok(warp::http::Response::builder()
-                    .status(400)
-                    .body(Vec::from(&b"Request error"[..])))
-            }
+fn serve(body: &[u8], servers: &[OhttpServer], mode: Mode) -> Response {
+    match generate_reply(servers, body, mode) {
+        Ok(resp) => {
+            let mut reply = Response::new(resp.into());
+            reply
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("message/ohttp-res"));
+            reply
+        }
+        Err(error) => {
+            let (status, body) = match error.downcast::<ohttp::Error>() {
+                Ok(error) => (
+                    HttpStatus::UNPROCESSABLE_ENTITY,
+                    format!("Error: {error:?}").into(),
+                ),
+                Err(_) => (HttpStatus::BAD_REQUEST, "Request error".into()),
+            };
+            let mut reply = Response::new(body);
+            *reply.status_mut() = status;
+            reply
         }
     }
-}
-
-fn with_ohttp(
-    ohttp: Arc<GatewayKeys>,
-) -> impl Filter<Extract = (Arc<GatewayKeys>,), Error = std::convert::Infallible> + Clone {
-    warp::any().map(move || Arc::clone(&ohttp))
 }
 
 fn new_server(key_id: u8, kem: Kem) -> Result<OhttpServer, ohttp::Error> {
@@ -179,13 +176,12 @@ fn new_server(key_id: u8, kem: Kem) -> Result<OhttpServer, ohttp::Error> {
 fn gateway_filter(
     ohttp: Vec<OhttpServer>,
     mode: Mode,
-) -> impl Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
+) -> impl Filter<Extract = (Response,), Error = warp::Rejection> + Clone {
+    let servers = Arc::new(ohttp);
     warp::post()
         .and(warp::path::end())
         .and(warp::body::bytes())
-        .and(with_ohttp(Arc::new(ohttp)))
-        .and(warp::any().map(move || mode))
-        .and_then(serve)
+        .map(move |body: warp::hyper::body::Bytes| serve(&body, &servers, mode))
 }
 
 async fn tls_connections(
@@ -244,8 +240,8 @@ mod tests {
     use ohttp::ClientRequest;
 
     use super::{
-        Args, Cursor, Kem, KeyConfig, Message, Mode, OhttpServer, StatusCode, StructOpt,
-        gateway_filter, new_server,
+        Args, Cursor, HttpStatus, Kem, KeyConfig, Message, Mode, OhttpServer, StatusCode,
+        StructOpt, gateway_filter, new_server,
     };
 
     #[test]
@@ -306,9 +302,6 @@ mod tests {
         .unwrap();
         let mut wire = Vec::new();
         message.write_bhttp(Mode::KnownLength, &mut wire).unwrap();
-        let mut expected = Vec::from(&b"Received:\r\n---8<---\r\n"[..]);
-        message.write_http(&mut expected).unwrap();
-        expected.extend_from_slice(b"--->8---\r\n");
 
         for &order in orders {
             let flags = std::iter::once("ohttp-server").chain(order.iter().map(|&(flag, _)| flag));
@@ -330,7 +323,7 @@ mod tests {
             .unwrap();
             let configs = KeyConfig::decode_list(&list).unwrap();
             assert_eq!(configs.len(), expected_kems.len());
-            let server = gateway_filter(servers, Mode::KnownLength);
+            let server = gateway_filter(servers, Mode::IndeterminateLength);
 
             for (index, (config, kem)) in configs.iter().zip(expected_kems).enumerate() {
                 let client = ClientRequest::from_encoded_config(&config.encode().unwrap()).unwrap();
@@ -342,15 +335,61 @@ mod tests {
                     .body(request)
                     .reply(&server)
                     .await;
-                assert_eq!(reply.status(), 200);
+                assert_eq!(reply.status(), HttpStatus::OK);
                 assert_eq!(reply.headers()["content-type"], "message/ohttp-res");
                 let clear = response.decapsulate(reply.body()).unwrap();
-                let response = Message::read_bhttp(&mut Cursor::new(clear)).unwrap();
-                assert_eq!(response.control().status(), Some(StatusCode::OK));
-                assert_eq!(response.content(), expected);
+                assert_echo_reply(clear, Mode::IndeterminateLength, &message);
             }
         }
     }
+
+    fn assert_echo_reply(wire: Vec<u8>, mode: Mode, request: &Message) {
+        let mut expected = b"Received:\r\n---8<---\r\n".to_vec();
+        request.write_http(&mut expected).unwrap();
+        expected.extend_from_slice(b"--->8---\r\n");
+
+        assert_eq!(Mode::try_from(u64::from(wire[0])).unwrap(), mode);
+        let reply = Message::read_bhttp(&mut Cursor::new(wire)).unwrap();
+        assert_eq!(reply.control().status(), Some(StatusCode::OK));
+        assert_eq!(reply.content(), expected);
+    }
+
+    #[tokio::test]
+    async fn gateway_rejects_bad_requests() {
+        ohttp::init();
+        let server = new_server(0, Kem::X25519Sha256).unwrap();
+        let config = server.config().encode().unwrap();
+        let encapsulate = |body: &[u8]| {
+            let client = ClientRequest::from_encoded_config(&config).unwrap();
+            client.encapsulate(body).unwrap().0
+        };
+        let no_host = Message::request(b"GET".into(), b"https".into(), vec![], b"/".into());
+        let mut wire = Vec::new();
+        no_host.write_bhttp(Mode::KnownLength, &mut wire).unwrap();
+        let filter = gateway_filter(vec![server], Mode::KnownLength);
+
+        for (request, status) in [
+            (vec![], HttpStatus::UNPROCESSABLE_ENTITY),
+            (vec![1], HttpStatus::UNPROCESSABLE_ENTITY),
+            (vec![0], HttpStatus::UNPROCESSABLE_ENTITY),
+            (encapsulate(b"invalid"), HttpStatus::BAD_REQUEST),
+            (encapsulate(&wire), HttpStatus::BAD_REQUEST),
+        ] {
+            let reply = warp::test::request()
+                .method("POST")
+                .body(request)
+                .reply(&filter)
+                .await;
+            assert_eq!(reply.status(), status);
+            let body = reply.body().as_ref();
+            if status == HttpStatus::BAD_REQUEST {
+                assert_eq!(body, b"Request error");
+            } else {
+                assert!(body.starts_with(b"Error: "));
+            }
+        }
+    }
+
     #[test]
     fn rejects_response_as_request() {
         let mut wire = Vec::new();
