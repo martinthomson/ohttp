@@ -38,6 +38,9 @@ path= "../ohttp"
 features = ["server"]
 default-features = false
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [dev-dependencies.ohttp]
 path= "../ohttp"
 features = ["client"]

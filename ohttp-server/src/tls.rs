@@ -107,3 +107,6 @@ pub(super) fn handshakes<I: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
     })
 }
+
+#[cfg(test)]
+mod tests;
