@@ -46,6 +46,7 @@ struct ChunkWriter<D, E> {
     dst: D,
     cipher: E,
     buf: Vec<u8>,
+    buf_pos: usize,
     closed: bool,
 }
 
@@ -76,35 +77,16 @@ impl<D: AsyncWrite, C: Encrypt> ChunkWriter<D, C> {
         if this.buf.is_empty() {
             return Poll::Ready(Ok(()));
         }
-        loop {
-            match this.dst.as_mut().poll_write(cx, &this.buf[..]) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(0)) => {
-                    // The underlying writer will not accept any more data.
-                    // Trying again would mean looping here forever.
-                    return Poll::Ready(Err(ErrorKind::WriteZero.into()));
-                }
-                Poll::Ready(Ok(len)) => {
-                    if len < this.buf.len() {
-                        // We've written something to the underlying writer,
-                        // which is probably blocked.
-                        // We could return `Poll::Pending`,
-                        // but that would mean taking responsibility
-                        // for calling `cx.waker().wake()`
-                        // when more space comes available.
-                        //
-                        // So, rather than do that, loop.
-                        // If the underlying writer is truly blocked,
-                        // it assumes responsibility for waking the task.
-                        *this.buf = this.buf.split_off(len);
-                    } else {
-                        this.buf.clear();
-                        return Poll::Ready(Ok(()));
-                    }
-                }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+        while *this.buf_pos < this.buf.len() {
+            let len = ready!(this.dst.as_mut().poll_write(cx, &this.buf[*this.buf_pos..]))?;
+            if len == 0 {
+                return Poll::Ready(Err(ErrorKind::WriteZero.into()));
             }
+            *this.buf_pos += len;
         }
+        this.buf.clear();
+        *this.buf_pos = 0;
+        Poll::Ready(Ok(()))
     }
 
     fn write_chunk(
@@ -133,14 +115,14 @@ impl<D: AsyncWrite, C: Encrypt> ChunkWriter<D, C> {
             this.buf.extend_from_slice(&len[w..]);
             this.buf.append(&mut ct);
         } else {
-            match this.dst.as_mut().poll_write(cx, &ct[..]) {
-                Poll::Pending => {
-                    *this.buf = ct;
-                }
-                Poll::Ready(Ok(w)) => {
-                    *this.buf = ct.split_off(w);
-                }
+            let w = match this.dst.as_mut().poll_write(cx, &ct) {
+                Poll::Pending => 0,
+                Poll::Ready(Ok(w)) => w,
                 Poll::Ready(e @ Err(_)) => return e,
+            };
+            if w < ct.len() {
+                *this.buf = ct;
+                *this.buf_pos = w;
             }
         }
         Ok(written)
@@ -218,6 +200,7 @@ impl<D> ClientRequest<D> {
                 dst,
                 cipher: hpke,
                 buf: header,
+                buf_pos: 0,
                 closed: false,
             },
         })
@@ -663,6 +646,7 @@ impl<S> ServerRequest<S> {
                 dst,
                 cipher: aead,
                 buf: response_nonce,
+                buf_pos: 0,
                 closed: false,
             },
         })
@@ -957,7 +941,9 @@ mod test {
         let (mut response_read, response_write) = Pipe::new();
         let response_write = Stutter::new(Dribble::new(response_write));
         let mut server_response = server_request.response(response_write).unwrap();
-        server_response.write_all(RESPONSE).sync_resolve().unwrap();
+        // A two-byte chunk length can also be partially written.
+        let response = [0x5a; 64];
+        server_response.write_all(&response).sync_resolve().unwrap();
         server_response.close().sync_resolve().unwrap();
 
         let enc_response = response_read.sync_read_to_end();
@@ -967,7 +953,7 @@ mod test {
         let enc_resp_stream = Stutter::new(Dribble::new(&enc_response[..]));
         let mut client_response = client_request.response(enc_resp_stream).unwrap();
         let response_buf = client_response.sync_read_to_end();
-        assert_eq!(response_buf, RESPONSE);
+        assert_eq!(response_buf, response);
         trace!("Response: {}", Hex(&response_buf));
     }
 
@@ -1584,7 +1570,8 @@ mod test {
         let client = ClientRequest::from_encoded_config(&encoded_config).unwrap();
 
         // This has enough space for the header, but not for all of the first chunk.
-        let mut space = [0; 64];
+        let header_len = crate::REQUEST_HEADER_LEN + client.config.kem().n_enc();
+        let mut space = vec![0; header_len + REQUEST.len()];
         let request_write = Cursor::new(&mut space[..]);
         let mut client_request = client.encapsulate_stream(request_write).unwrap();
         // The part of the chunk that doesn't fit is buffered, so this succeeds.
