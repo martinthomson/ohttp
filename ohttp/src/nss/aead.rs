@@ -153,6 +153,53 @@ impl Aead {
         Ok(pt)
     }
 
+    pub(crate) fn seal_with_prefix(
+        &mut self,
+        aad: &[u8],
+        pt: &[u8],
+        prefix: &[u8],
+    ) -> Res<Vec<u8>> {
+        assert_eq!(self.mode, Mode::Encrypt);
+        let mut nonce = self.nonce_base;
+        let size = self.algorithm.ciphertext_len(pt.len())?;
+        let maxout = c_int_len(size)?;
+        let aad_len = c_int_len(aad.len())?;
+        let tag_len = c_int_len(TAG_LEN)?;
+        let input_len = maxout - tag_len;
+        let output_len = prefix.len().checked_add(size).ok_or(Error::Internal)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(output_len)
+            .map_err(|_| Error::Internal)?;
+        out.extend_from_slice(prefix);
+        out.resize(output_len, 0);
+        let ct = &mut out[prefix.len()..];
+        let mut ct_len: c_int = 0;
+        let mut tag = [0; TAG_LEN];
+        secstatus_to_res(unsafe {
+            PK11_AEADOp(
+                self.ctx.ptr(),
+                CK_GENERATOR_FUNCTION::from(CKG_GENERATE_COUNTER_XOR),
+                c_int_len(NONCE_LEN - COUNTER_LEN)?, // Fixed portion of the nonce.
+                nonce.as_mut_ptr(),
+                c_int_len(nonce.len())?,
+                aad.as_ptr(),
+                aad_len,
+                ct.as_mut_ptr(),
+                &raw mut ct_len,
+                maxout,
+                tag.as_mut_ptr(),
+                tag_len,
+                pt.as_ptr(),
+                input_len,
+            )
+        })?;
+        if ct_len != input_len {
+            return Err(Error::Internal);
+        }
+        ct[pt.len()..].copy_from_slice(&tag);
+        Ok(out)
+    }
+
     pub fn open_seq(&mut self, aad: &[u8], seq: SequenceNumber, ct: &[u8]) -> Res<Vec<u8>> {
         assert_eq!(self.mode, Mode::Decrypt);
         let mut nonce = self.nonce_base;
@@ -182,45 +229,7 @@ impl Decrypt for Aead {
 
 impl Encrypt for Aead {
     fn seal(&mut self, aad: &[u8], pt: &[u8]) -> Res<Vec<u8>> {
-        assert_eq!(self.mode, Mode::Encrypt);
-        // A copy for the nonce generator to write into.  But we don't use the value.
-        let mut nonce = self.nonce_base;
-
-        // Ciphertext with enough space for the tag.
-        // Even though we give the operation a separate buffer for the tag,
-        // reserve the capacity on allocation.
-        let size = pt.len().checked_add(TAG_LEN).ok_or(Error::Internal)?;
-        let maxout = c_int_len(size)?;
-        let aad_len = c_int_len(aad.len())?;
-        let tag_len = c_int_len(TAG_LEN)?;
-        let input_len = maxout - tag_len;
-        let mut ct = vec![0; size];
-        let mut ct_len: c_int = 0;
-        let mut tag = [0; TAG_LEN];
-        secstatus_to_res(unsafe {
-            PK11_AEADOp(
-                self.ctx.ptr(),
-                CK_GENERATOR_FUNCTION::from(CKG_GENERATE_COUNTER_XOR),
-                c_int_len(NONCE_LEN - COUNTER_LEN)?, // Fixed portion of the nonce.
-                nonce.as_mut_ptr(),
-                c_int_len(nonce.len())?,
-                aad.as_ptr(),
-                aad_len,
-                ct.as_mut_ptr(),
-                &raw mut ct_len,
-                maxout,
-                tag.as_mut_ptr(),
-                tag_len,
-                pt.as_ptr(),
-                input_len,
-            )
-        })?;
-        if ct_len != input_len {
-            return Err(Error::Internal);
-        }
-        ct.truncate(pt.len());
-        ct.extend_from_slice(&tag);
-        Ok(ct)
+        self.seal_with_prefix(aad, pt, &[])
     }
 
     fn alg(&self) -> AeadId {

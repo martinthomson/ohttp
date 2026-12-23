@@ -12,7 +12,7 @@ use std::{ptr::null, sync::OnceLock};
 pub use err::Error;
 use err::secstatus_to_res;
 
-pub use self::p11::{PrivateKey, PublicKey, SymKey, random};
+pub use self::p11::{PrivateKey, PublicKey, SymKey, fill_random};
 
 #[allow(clippy::pedantic, non_upper_case_globals, clippy::upper_case_acronyms)]
 mod nss_init {

@@ -1,31 +1,12 @@
-#![allow(dead_code)] // TODO: remove
-
 use hkdf::Hkdf as HkdfImpl;
-use log::trace;
 use sha2::{Sha256, Sha384, Sha512};
 
 use super::SymKey;
 use crate::{
-    Hex,
+    INFO_KEY, INFO_NONCE, NONCE_LEN,
     err::{Error, Res},
     hpke::{Aead, Kdf},
 };
-
-#[derive(Clone, Copy)]
-pub enum KeyMechanism {
-    Aead(Aead),
-    #[allow(dead_code)] // We don't use this one.
-    Hkdf,
-}
-
-impl KeyMechanism {
-    fn len(self) -> usize {
-        match self {
-            Self::Aead(a) => a.n_k(),
-            Self::Hkdf => 0, // Let the underlying module decide.
-        }
-    }
-}
 
 pub enum Hkdf {
     Sha256,
@@ -48,6 +29,33 @@ impl Hkdf {
         Ok(SymKey::from(ikm))
     }
 
+    pub(crate) fn response_key(
+        &self,
+        salt: &[u8],
+        secret: &SymKey,
+        algorithm: Aead,
+    ) -> Res<(SymKey, [u8; NONCE_LEN])> {
+        let mut key = SymKey::from(vec![0; algorithm.n_k()]);
+        let mut nonce = [0; NONCE_LEN];
+        macro_rules! derive {
+            ($digest:ty) => {{
+                let hkdf = HkdfImpl::<$digest>::new(Some(salt), secret.as_ref());
+                hkdf.expand(INFO_KEY, &mut key.0)
+                    .map_err(|_| Error::Internal)?;
+                hkdf.expand(INFO_NONCE, &mut nonce)
+                    .map_err(|_| Error::Internal)?;
+            }};
+        }
+
+        match self {
+            Self::Sha256 => derive!(Sha256),
+            Self::Sha384 => derive!(Sha384),
+            Self::Sha512 => derive!(Sha512),
+        }
+        Ok((key, nonce))
+    }
+
+    #[cfg(test)]
     #[allow(clippy::unnecessary_wraps)]
     pub fn extract(&self, salt: &[u8], ikm: &SymKey) -> Res<SymKey> {
         let prk = match self {
@@ -61,22 +69,10 @@ impl Hkdf {
                 SymKey::from(HkdfImpl::<Sha512>::extract(Some(salt), &ikm.0).0.as_slice())
             }
         };
-        trace!(
-            "HKDF extract: salt={salt} ikm={ikm:?} prk={prk:?}",
-            salt = Hex(&salt),
-        );
         Ok(prk)
     }
 
-    pub fn expand_key(&self, prk: &SymKey, info: &[u8], key_mech: KeyMechanism) -> Res<SymKey> {
-        let okm = SymKey::from(self.expand_data(prk, info, key_mech.len())?);
-        trace!(
-            "HKDF expand_key: prk={prk:?} info={info} okm={okm:?}",
-            info = Hex(&info),
-        );
-        Ok(okm)
-    }
-
+    #[cfg(test)]
     pub fn expand_data(&self, prk: &SymKey, info: &[u8], len: usize) -> Res<Vec<u8>> {
         let mut okm = vec![0; len];
         match self {
@@ -93,10 +89,6 @@ impl Hkdf {
                 h.expand(info, &mut okm).map_err(|_| Error::Internal)?;
             }
         }
-        trace!(
-            "HKDF expand_data: prk={prk:?} info={info} len={len}",
-            info = Hex(&info),
-        );
         Ok(okm)
     }
 }
