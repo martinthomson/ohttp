@@ -506,21 +506,21 @@ fn bad_utf8_error_omits_content() {
 }
 
 /// A 204 or 304 response ends with its header section in HTTP/1.1,
-/// so it carries no framing field, content, or trailers.
+/// so it carries no framing field, and content and trailers are omitted.
 #[test]
 fn no_content_status_to_http() {
     for status in [204_u16, 304] {
-        let control = format!("HTTP/1.1 {status} Reason\r\n");
+        let expected = format!("HTTP/1.1 {status} Reason\r\n\r\n");
         let mut m = Message::response(StatusCode::try_from(status).unwrap());
         m.write_content("a");
         let mut buf = Vec::new();
         m.write_http(&mut buf).unwrap();
-        assert_eq!(buf, format!("{control}\r\n").as_bytes());
+        assert_eq!(buf, expected.as_bytes());
 
         m.put_trailer("t", "value");
         let mut buf = Vec::new();
         m.write_http(&mut buf).unwrap();
-        assert_eq!(buf, format!("{control}\r\n").as_bytes());
+        assert_eq!(buf, expected.as_bytes());
     }
 
     // A 200 status includes the body.
