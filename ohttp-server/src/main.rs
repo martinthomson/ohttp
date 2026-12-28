@@ -377,7 +377,7 @@ mod tests {
             let client = ClientRequest::from_encoded_config(&config).unwrap();
             client.encapsulate(body).unwrap().0
         };
-        let no_host = Message::request(b"GET".into(), b"https".into(), vec![], b"/".into());
+        let no_host = Message::request(b"GET", b"https", b"", b"/");
         let mut wire = Vec::new();
         no_host.write_bhttp(Mode::KnownLength, &mut wire).unwrap();
         let filter = gateway_filter(vec![server], Mode::KnownLength);
@@ -412,8 +412,7 @@ mod tests {
             (16 * 1024, true, 0),
             (16 * 1024, false, 256),
         ] {
-            let mut request =
-                Message::request(b"POST".into(), b"https".into(), vec![], b"/".into());
+            let mut request = Message::request(b"POST", b"https", b"", b"/");
             request.put_header(b"host", b"example.com");
             request.write_content(vec![b'x'; size]);
             if trailers {

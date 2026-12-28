@@ -611,10 +611,10 @@ mod test {
     #[test]
     fn invalid_control_data() {
         let m = Message::request(
-            b"GET /x HTTP/1.1\r\nhost: evil.example\r\n\r\nGET".to_vec(),
-            b"https".to_vec(),
-            b"example.com".to_vec(),
-            b"/".to_vec(),
+            b"GET /x HTTP/1.1\r\nhost: evil.example\r\n\r\nGET",
+            b"https",
+            b"example.com",
+            b"/",
         );
         let mut buf = Vec::new();
         m.write_bhttp(Mode::KnownLength, &mut buf).unwrap();
