@@ -954,14 +954,19 @@ pub struct Message {
 impl Message {
     /// Construct a minimal request message.
     #[must_use]
-    pub fn request(method: Vec<u8>, scheme: Vec<u8>, authority: Vec<u8>, path: Vec<u8>) -> Self {
+    pub fn request(
+        method: impl Into<Vec<u8>>,
+        scheme: impl Into<Vec<u8>>,
+        authority: impl Into<Vec<u8>>,
+        path: impl Into<Vec<u8>>,
+    ) -> Self {
         Self {
             informational: Vec::new(),
             header: Header::from(ControlData::Request {
-                method,
-                scheme,
-                authority,
-                path,
+                method: method.into(),
+                scheme: scheme.into(),
+                authority: authority.into(),
+                path: path.into(),
             }),
             content: Vec::new(),
             trailer: FieldSection::default(),

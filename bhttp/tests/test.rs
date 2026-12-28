@@ -325,23 +325,13 @@ fn host_from_authority() {
     assert_eq!(&buf[..], EXPECTED);
 
     // Without any `Host` field, one is still added.
-    let m = Message::request(
-        b"GET".to_vec(),
-        b"https".to_vec(),
-        b"public.example".to_vec(),
-        b"/".to_vec(),
-    );
+    let m = Message::request(b"GET", b"https", b"public.example", b"/");
     let mut buf = Vec::new();
     m.write_http(&mut buf).unwrap();
     assert_eq!(&buf[..], EXPECTED);
 
     // Any userinfo in the authority is not written out.
-    let m = Message::request(
-        b"GET".to_vec(),
-        b"https".to_vec(),
-        b"user@public.example".to_vec(),
-        b"/".to_vec(),
-    );
+    let m = Message::request(b"GET", b"https", b"user@public.example", b"/");
     let mut buf = Vec::new();
     m.write_http(&mut buf).unwrap();
     assert_eq!(
@@ -379,12 +369,7 @@ fn multiple_http_host() {
 /// matching the name case-insensitively, but only if there is exactly one.
 #[test]
 fn multiple_bhttp_host() {
-    let mut m = Message::request(
-        b"GET".to_vec(),
-        b"https".to_vec(),
-        Vec::new(),
-        b"/".to_vec(),
-    );
+    let mut m = Message::request(b"GET", b"https", b"", b"/");
     m.put_header("Host", "public.example");
     let mut buf = Vec::new();
     m.write_http(&mut buf).unwrap();
@@ -592,12 +577,7 @@ fn empty_field_name_new() {
 /// which is framed according to the content of the message.
 #[test]
 fn framing_fields_not_copied() {
-    let mut m = Message::request(
-        b"POST".to_vec(),
-        b"https".to_vec(),
-        Vec::new(),
-        b"/".to_vec(),
-    );
+    let mut m = Message::request(b"POST", b"https", b"", b"/");
     m.put_header("host", "example.com");
     m.put_header("content-length", "200");
     m.put_header("Content-Length", "300");
@@ -742,12 +722,7 @@ fn invalid_control_data() {
 
     fn read(control: Control, mode: Mode) -> Result<Message, Error> {
         let (method, scheme, authority, path) = control;
-        let m = Message::request(
-            method.to_vec(),
-            scheme.to_vec(),
-            authority.to_vec(),
-            path.to_vec(),
-        );
+        let m = Message::request(method, scheme, authority, path);
         let mut buf = Vec::new();
         m.write_bhttp(mode, &mut buf).unwrap();
         Message::read_bhttp(&mut Cursor::new(&buf[..]))
