@@ -458,6 +458,42 @@ fn equivalent_http_host() {
     }
 }
 
+/// A server-wide OPTIONS request keeps the asterisk-form of request target
+/// when it is written out, whether or not the message has an authority.
+#[test]
+fn asterisk_request_target() {
+    const OPTIONS: &[u8] = b"OPTIONS * HTTP/1.1\r\n\
+                             host: example.com\r\n\
+                             \r\n";
+
+    let from_http = Message::read_http(&mut Cursor::new(OPTIONS)).unwrap();
+    assert_eq!(from_http.control().path(), Some(&b"*"[..]));
+    assert_eq!(from_http.control().authority(), Some(&b"example.com"[..]));
+
+    // The same control data, with and without an authority.
+    let mut no_authority = Message::request(
+        b"OPTIONS".to_vec(),
+        b"https".to_vec(),
+        Vec::new(),
+        b"*".to_vec(),
+    );
+    no_authority.put_header("host", "example.com");
+    for m in [&from_http, &no_authority] {
+        let mut buf = Vec::new();
+        m.write_http(&mut buf).unwrap();
+        assert_eq!(&buf[..], OPTIONS);
+
+        for mode in [Mode::KnownLength, Mode::IndeterminateLength] {
+            let mut wire = Vec::new();
+            m.write_bhttp(mode, &mut wire).unwrap();
+            let binary = Message::read_bhttp(&mut Cursor::new(&wire[..])).unwrap();
+            let mut buf = Vec::new();
+            binary.write_http(&mut buf).unwrap();
+            assert_eq!(&buf[..], OPTIONS);
+        }
+    }
+}
+
 /// Verify that very bad chunked encoding produces an error.
 #[test]
 fn bad_chunked() {

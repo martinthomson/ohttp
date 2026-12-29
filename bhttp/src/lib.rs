@@ -36,6 +36,9 @@ const COOKIE: &[u8] = b"cookie";
 const HOST: &[u8] = b"host";
 const TRANSFER_ENCODING: &[u8] = b"transfer-encoding";
 const CHUNKED: &[u8] = b"chunked";
+/// The asterisk-form of request-target, used for a server-wide OPTIONS request.
+#[cfg(feature = "http")]
+const ASTERISK: &[u8] = b"*";
 
 /// An HTTP status code.
 #[derive(Clone, Copy, Debug)]
@@ -771,7 +774,10 @@ impl ControlData {
             } => {
                 w.write_all(method)?;
                 w.write_all(b" ")?;
-                if !authority.is_empty() {
+                // The asterisk-form of request-target is just "*"
+                // (RFC 9112, Section 3.2.4); the authority goes in the
+                // Host field that `Message::write_http` writes.
+                if !authority.is_empty() && path != ASTERISK {
                     w.write_all(scheme)?;
                     w.write_all(b"://")?;
                     w.write_all(Self::strip_userinfo(authority))?;
